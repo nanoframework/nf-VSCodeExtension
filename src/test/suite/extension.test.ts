@@ -3,9 +3,11 @@
  */
 
 import * as assert from 'assert';
+import { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import os from 'os';
 import * as path from 'path';
+import { PassThrough } from 'stream';
 
 // You can import and use all API from the 'vscode' module
 // as well as import your extension to test it
@@ -311,6 +313,43 @@ suite('Extension Test Suite', () => {
 			NanoBridge.prototype.connect = originalConnect;
 			NanoBridge.prototype.deployWithResult = originalDeploy;
 			NanoBridge.prototype.terminate = originalTerminate;
+		}
+	});
+
+	test('Preserves split UTF-8 characters in captured and streamed build output', async () => {
+		const originalSpawnProcess = Executor.spawnProcess;
+		const child = new ChildProcess();
+		const stdout = new PassThrough();
+		const stderr = new PassThrough();
+		Object.defineProperties(child, {
+			stdout: { value: stdout },
+			stderr: { value: stderr }
+		});
+		Executor.spawnProcess = () => child;
+		const chunks: string[] = [];
+
+		try {
+			const execution = Executor.runSpawn('build', [], undefined, 'build', {
+				append: text => { chunks.push(text); }
+			});
+			stdout.write(Buffer.from('Building '));
+			stdout.write(Buffer.from([0xe2, 0x82]));
+			stdout.write(Buffer.from([0xac, 0x0a]));
+			stderr.write(Buffer.from('Warning '));
+			stderr.write(Buffer.from([0xf0, 0x9f]));
+			stderr.write(Buffer.from([0x8c]));
+			stderr.write(Buffer.from([0x8d, 0x0a]));
+			child.emit('close', 0);
+
+			const result = await execution;
+			assert.strictEqual(result.success, true);
+			assert.strictEqual(result.stdout, 'Building \u20ac\n');
+			assert.strictEqual(result.stderr, 'Warning \ud83c\udf0d\n');
+			assert.strictEqual(chunks.join(''), 'Building \u20ac\nWarning \ud83c\udf0d\n');
+		} finally {
+			Executor.spawnProcess = originalSpawnProcess;
+			stdout.destroy();
+			stderr.destroy();
 		}
 	});
 
