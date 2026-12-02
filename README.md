@@ -60,7 +60,7 @@ Deploy builds the selected project automatically; running Build first is not req
 
 You'll get as well the status of the deployment happening in the Terminal.
 
-Preview (v2) deployments stream bridge progress and diagnostic messages to the **nanoFramework Deploy** terminal, where errors can be copied for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, these messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
+Preview (v2) builds and deployments stream to a single **nanoFramework Build & Deploy** terminal, with build output followed by essential deployment progress and errors. Internal bridge diagnostics are hidden by default; set `nanoFramework.deployment.verbosity` to `"information"` or `"debug"` for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, deployment messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
 
 ### Create solutions and projects
 
@@ -168,7 +168,7 @@ The extension provides full debugging support for .NET nanoFramework application
 | **Debug Console** | See `Debug.WriteLine` output and evaluate expressions |
 | **Exception Handling** | Break on exceptions (configurable) |
 
-The **Debug Console** is focused automatically when a nanoFramework launch or attach session starts. Set `"internalConsoleOptions": "neverOpen"` in your debug configuration to disable this behavior.
+The **Debug Console** is focused automatically when a nanoFramework launch or attach is requested (for example, by pressing F5), before device selection and startup, so preliminary messages are visible. This respects the `debug.internalConsoleOptions` VS Code setting; `internalConsoleOptions` in your debug configuration overrides that setting. Set either to `"neverOpen"` to disable automatic focus, unless overridden by the debug configuration.
 
 ### launch.json Configuration
 
