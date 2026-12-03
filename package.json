@@ -359,6 +359,12 @@
           "default": "None",
           "description": "Logging level for test execution: None (no extra output), Normal (important events), Verbose (full diagnostics)."
         },
+        "nanoFramework.deployment.verbosity": {
+          "type": "string",
+          "enum": ["none", "information", "debug"],
+          "default": "none",
+          "description": "Preview deployment logging: none shows essential progress and errors; information and debug enable bridge diagnostics."
+        },
         "nanoFramework.test.nanoclrVersion": {
           "type": "string",
           "default": "",

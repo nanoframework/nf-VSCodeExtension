@@ -40,7 +40,7 @@ class InlineDebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory 
  * Debug Configuration Provider for nanoFramework
  * Resolves and validates debug configurations before a debug session starts
  */
-class NanoDebugConfigurationProvider implements vscode.DebugConfigurationProvider {
+export class NanoDebugConfigurationProvider implements vscode.DebugConfigurationProvider {
     private _context: vscode.ExtensionContext | undefined;
     private _extensionPath: string = '';
 
@@ -77,6 +77,14 @@ class NanoDebugConfigurationProvider implements vscode.DebugConfigurationProvide
         if (config.request === 'launch' && !config.program) {
             vscode.window.showInformationMessage("Cannot find a program to debug");
             return undefined;
+        }
+
+        const internalConsoleOptions = config.internalConsoleOptions
+            ?? vscode.workspace.getConfiguration('debug', folder?.uri).get<string>('internalConsoleOptions');
+        if (config.type === 'nanoframework' && internalConsoleOptions !== 'neverOpen') {
+            await vscode.commands.executeCommand('workbench.debug.action.focusRepl').then(undefined, error => {
+                vscode.window.showErrorMessage(`Could not focus the nanoFramework Debug Console: ${error}`);
+            });
         }
 
         // Handle device selection for attach or launch

@@ -346,7 +346,8 @@ export class Executor {
         command: string,
         args: string[],
         options?: cp.SpawnOptions,
-        kind: ExecutionKind = 'tooling'
+        kind: ExecutionKind = 'tooling',
+        output?: Pick<vscode.OutputChannel, 'append'>
     ): Promise<ExecutionResult> {
         return new Promise((resolve) => {
             console.log(`Executing spawn command: ${command} ${args.join(' ')}`);
@@ -364,19 +365,24 @@ export class Executor {
             let stderr = '';
 
             if (child.stdout) {
-                child.stdout.on('data', (data: Buffer) => {
-                    stdout += data.toString();
+                child.stdout.setEncoding('utf8');
+                child.stdout.on('data', (data: string) => {
+                    stdout += data;
+                    output?.append(data);
                 });
             }
 
             if (child.stderr) {
-                child.stderr.on('data', (data: Buffer) => {
-                    stderr += data.toString();
+                child.stderr.setEncoding('utf8');
+                child.stderr.on('data', (data: string) => {
+                    stderr += data;
+                    output?.append(data);
                 });
             }
 
             child.on('error', (error) => {
                 console.error(`Spawn command error: ${error.message}`);
+                output?.append(`${error.message}\n`);
                 resolve({
                     success: false,
                     stdout: stdout,
