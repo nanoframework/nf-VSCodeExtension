@@ -12,7 +12,7 @@ import * as path from "path";
 import * as os from 'os';
 import * as fs from 'fs';
 import * as https from 'https';
-import { Executor } from "./executor";
+import { ExecutionResult, Executor } from "./executor";
 import * as cp from 'child_process';
 import * as vscode from 'vscode';
 import { isProjectFile, isSolutionFile } from './utils';
@@ -67,19 +67,25 @@ function hasPeAssemblies(assembliesPath: string): boolean {
 
 type DeploymentOutput = Pick<vscode.OutputChannel, 'appendLine'>;
 
+function showCapturedTerminalOutput(result: ExecutionResult, output?: DeploymentOutput): void {
+    if (result.stdout || result.stderr) {
+        const channel = output ?? getBuildOutputChannel();
+        if (result.stdout) {
+            channel.appendLine(result.stdout);
+        }
+        if (result.stderr) {
+            channel.appendLine(result.stderr);
+        }
+        if (!output) {
+            getBuildOutputChannel().show(true);
+        }
+    }
+}
+
 async function runPreviewTerminalCommand(command: string, kind: 'build' | 'deployment'): Promise<string | null> {
     const result = await Executor.runInTerminalAndWait(command, 'dotnet', kind);
     // Shell integration may be unavailable, in which case Executor captures the output.
-    if (result.stdout || result.stderr) {
-        const output = getBuildOutputChannel();
-        if (result.stdout) {
-            output.appendLine(result.stdout);
-        }
-        if (result.stderr) {
-            output.appendLine(result.stderr);
-        }
-        output.show(true);
-    }
+    showCapturedTerminalOutput(result);
     return result.success ? null : result.stderr || `Preview ${kind} failed: ${result.status} (exit code ${result.exitCode ?? 'unknown'}).`;
 }
 
@@ -183,7 +189,7 @@ function buildNanoffDeployCommands(
     return commands;
 }
 
-async function deployContentFiles(
+export async function deployContentFiles(
     fileUri: string,
     configuration: string,
     serialPath: string,
@@ -205,6 +211,7 @@ async function deployContentFiles(
     output?.appendLine(`Content deployment command: ${command}`);
     if (visible) {
         const result = await Executor.runInTerminalAndWait(command, 'dotnet', 'deployment');
+        showCapturedTerminalOutput(result, output);
         return result.success ? null : result.stderr || `Content deployment failed with exit code ${result.exitCode ?? 'unknown'}.`;
     }
 

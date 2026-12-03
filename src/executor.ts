@@ -225,7 +225,8 @@ export class Executor {
             const result = await this.runSpawn(
                 nativeWindows ? 'powershell.exe' : 'bash',
                 nativeWindows
-                    ? ['-NoProfile', '-NonInteractive', '-Command', `${command}; exit $LASTEXITCODE`]
+                    ? ['-NoProfile', '-NonInteractive', '-Command',
+                        `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = $null; try { ${command}; if ($null -eq $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE } catch { Write-Error $_ -ErrorAction Continue; exit 1 }`]
                     : ['-lc', command],
                 undefined,
                 kind);

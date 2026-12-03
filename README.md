@@ -84,6 +84,8 @@ Then select the type of project you want to add.
 
 Finally, choose whether this is a normal stable project or a Preview (v2) project. Stable and Preview projects are created from separate Visual Studio extension templates. The build preparation script downloads pinned stable and Preview VSIX artifacts, verifies their SHA-256 hashes, and extracts each artifact's templates and project-system SDK into a separate family resource directory.
 
+The Preview VSIX is pinned to 2022.14.4.1 rather than the gallery's moving latest version. Updating this pin requires updating its download URL, SHA-256 hash, and template package expectations together.
+
 The selected template is authoritative for the complete project family, including CoreLibrary, TestFramework, package references, runsettings, and build tooling. Preview projects must be used with preview v2 device firmware and compatible Preview libraries. Stable and Preview libraries cannot be mixed in the same project or solution build.
 
 To convert an existing project, right-click its `.nfproj` file and select `nanoFramework: Switch Project Between v1 and Preview v2`. The extension detects the CoreLibrary family and offers the opposite family. It applies the target template's exact framework packages, including TestFramework, resolves compatible versions for additional packages, and updates `.nfproj` references and `packages.config` together. Existing project content and customized runsettings are preserved, and changed files are restored if migration cannot be completed.

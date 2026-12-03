@@ -20,7 +20,7 @@ import {
 	NanoBridge,
 	toBridgePath
 } from '../../debugger/bridge/nanoBridge';
-import { cleanBinFiles, deployPreviewAssemblies, Dotnet, getPreviewMetadataTaskPath, getProjectFamily, validateNanoFrameworkBuildTarget } from '../../dotnet';
+import { cleanBinFiles, deployContentFiles, deployPreviewAssemblies, Dotnet, getPreviewMetadataTaskPath, getProjectFamily, validateNanoFrameworkBuildTarget } from '../../dotnet';
 import { ExecutionKind, Executor } from '../../executor';
 import { NanoDebugConfigurationProvider } from '../../extension';
 import { NuGetManager, NuGetService, selectNugetSources } from '../../nuget';
@@ -390,10 +390,11 @@ suite('Extension Test Suite', () => {
 		}
 	});
 
-	test('Preserves shell command chaining and failure status without terminal shell integration', async () => {
+	test('Preserves shell command chaining and native failure statuses without terminal shell integration', async () => {
 		const originalCreateTerminal = vscode.window.createTerminal;
 		const originalShouldUseWsl = Executor.shouldUseWsl;
 		const originalPlatform = os.platform;
+		const originalRunSpawn = Executor.runSpawn;
 		const terminal = originalCreateTerminal('nanoFramework fallback test');
 		const proxy = new Proxy(terminal, {
 			get: (target, property) => property === 'shellIntegration'
@@ -413,12 +414,76 @@ suite('Extension Test Suite', () => {
 			assert.strictEqual(result.exitCode, 1);
 			assert.strictEqual(result.stdout, 'Build output\n');
 			assert.strictEqual(result.stderr, 'Deployment error\n');
+
+			os.platform = () => 'win32';
+			Executor.runSpawn = (command, args, options, kind, output) => {
+				assert.strictEqual(command, 'powershell.exe');
+				return originalRunSpawn.call(Executor, process.platform === 'win32' ? command : 'pwsh', args, {
+					...options,
+					env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+				}, kind, output);
+			};
+			const node = `& '${process.execPath.replace(/'/g, "''")}' -e`;
+			for (const scenario of [
+				{ command: 'nf_missing_deploy_tool', exitCode: 1 },
+				{ command: `${node} 'process.exit(0)'; nf_missing_deploy_tool`, exitCode: 1 },
+				{ command: `${node} 'process.exit(7)'`, exitCode: 7 },
+				{ command: `${node} 'process.exit(0)'`, exitCode: 0 }
+			]) {
+				const result = await Executor.runInTerminalAndWait(scenario.command, 'nf-fallback-test', 'deployment');
+				assert.strictEqual(result.exitCode, scenario.exitCode, result.stderr || scenario.command);
+				assert.strictEqual(result.success, scenario.exitCode === 0);
+				if (scenario.command.includes('nf_missing_deploy_tool')) {
+					assert.ok(result.stderr?.includes('nf_missing_deploy_tool'));
+				}
+			}
 		} finally {
 			vscode.window.createTerminal = originalCreateTerminal;
 			Executor.shouldUseWsl = originalShouldUseWsl;
 			os.platform = originalPlatform;
+			Executor.runSpawn = originalRunSpawn;
 			Executor.onDidCloseTerminal(proxy);
 			terminal.dispose();
+		}
+	});
+
+	test('Retains captured content deployment output on success and failure without shell integration', async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nf-content-deploy-output-'));
+		const project = createFamilyProject(directory, 'App', '2.0.0-preview.125');
+		const projectDir = path.dirname(project);
+		fs.writeFileSync(project, '<Project><Content Include="data.txt"><CopyToOutputDirectory>Always</CopyToOutputDirectory></Content></Project>');
+		fs.writeFileSync(path.join(projectDir, 'data.txt'), 'content');
+		const originalRunHidden = Executor.runHidden;
+		const originalRunInTerminalAndWait = Executor.runInTerminalAndWait;
+		Executor.runHidden = async () => ({ success: true, stdout: 'nanoff 3.0.0', exitCode: 0 });
+		try {
+			for (const scenario of [
+				{ success: true, stdout: 'Content deployed', stderr: '' },
+				{ success: false, stdout: 'Content deployment diagnostic', stderr: '' },
+				{ success: false, stdout: '', stderr: 'Device rejected content' }
+			]) {
+				const lines: string[] = [];
+				Executor.runInTerminalAndWait = async () => ({
+					...scenario,
+					status: scenario.success ? 'success' : 'failure',
+					exitCode: scenario.success ? 0 : 1
+				});
+				const error = await deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, true, {
+					appendLine: line => lines.push(line)
+				});
+				assert.strictEqual(error === null, scenario.success);
+				if (scenario.stdout) {
+					assert.ok(lines.includes(scenario.stdout));
+				}
+				if (scenario.stderr) {
+					assert.ok(lines.includes(scenario.stderr));
+					assert.strictEqual(error, scenario.stderr);
+				}
+			}
+		} finally {
+			Executor.runHidden = originalRunHidden;
+			Executor.runInTerminalAndWait = originalRunInTerminalAndWait;
+			fs.rmSync(directory, { recursive: true, force: true });
 		}
 	});
 
@@ -519,8 +584,8 @@ suite('Extension Test Suite', () => {
 			{ id: 'nanoFramework.TestFramework', version: '3.0.77' }
 		]);
 		assert.deepStrictEqual(getTemplatePackages(templateRoot, 2, 'unitTest'), [
-			{ id: 'nanoFramework.CoreLibrary', version: '2.0.0-preview.30' },
-			{ id: 'nanoFramework.TestFramework', version: '4.0.0-preview.45' }
+			{ id: 'nanoFramework.CoreLibrary', version: '2.0.0-preview.125' },
+			{ id: 'nanoFramework.TestFramework', version: '4.0.0-preview.74' }
 		]);
 	});
 
@@ -772,13 +837,13 @@ suite('Extension Test Suite', () => {
 			assert.strictEqual(NuGetManager.getProjectVersion(fixture.projectPath), 2);
 			let project = fs.readFileSync(fixture.projectPath, 'utf8');
 			let packages = fs.readFileSync(fixture.packagesPath, 'utf8');
-			assert.match(project, /CoreLibrary\.2\.0\.0-preview\.30\\lib\\netnano1\.0/);
+			assert.match(project, /CoreLibrary\.2\.0\.0-preview\.125\\lib\\netnano1\.0/);
 			assert.match(project, /System\.Text\.2\.0\.0-preview\.4\\lib\\netnano1\.0/);
 			assert.match(project, /mscorlib, Version=2\.0\.0\.0/);
 			assert.doesNotMatch(project, /Version=2\.0\.0-preview/);
-			assert.match(project, /TestFramework\.4\.0\.0-preview\.45\\lib\\nanoFramework\.TestFramework\.dll/);
-			assert.doesNotMatch(project, /TestFramework\.4\.0\.0-preview\.45\\lib\\netnano1\.0/);
-			assert.match(packages, /TestFramework" version="4\.0\.0-preview\.45"/);
+			assert.match(project, /TestFramework\.4\.0\.0-preview\.74\\lib\\nanoFramework\.TestFramework\.dll/);
+			assert.doesNotMatch(project, /TestFramework\.4\.0\.0-preview\.74\\lib\\netnano1\.0/);
+			assert.match(packages, /TestFramework" version="4\.0\.0-preview\.74"/);
 
 			await NuGetManager.migrateProjectVersion(fixture.projectPath, 1, templateRoot);
 			assert.strictEqual(NuGetManager.getProjectVersion(fixture.projectPath), 1);
