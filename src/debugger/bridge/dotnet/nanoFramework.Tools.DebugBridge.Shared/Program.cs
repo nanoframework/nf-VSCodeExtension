@@ -23,8 +23,20 @@ class Program
     private static DebugBridgeSession? _session;
     private static bool _running = true;
 
-    static async Task Main(string[] args)
+    static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0)
+        {
+            if (args.Length != 4 || args[0] != "--deploy"
+                || args[3] is not ("none" or "information" or "debug"))
+            {
+                Console.Error.WriteLine("Usage: dotnet nanoFramework.Tools.DebugBridge.dll --deploy <assembliesPath> <device> <none|information|debug>");
+                return 1;
+            }
+
+            return await RunDeployment(args[1], args[2], args[3]);
+        }
+
         // Set up console for JSON communication
         Console.InputEncoding = System.Text.Encoding.UTF8;
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -62,6 +74,53 @@ class Program
             _session.OnEvent -= SendEvent;
             _session.Dispose();
             _session = null;
+        }
+        return 0;
+    }
+
+    private static async Task<int> RunDeployment(string assembliesPath, string device, string verbosity)
+    {
+        using var session = new DebugBridgeSession();
+        session.OnEvent += (_, evt) =>
+        {
+            if (evt.Body is OutputEventBody output)
+            {
+                var writer = output.Category == "stderr" ? Console.Error : Console.Out;
+                writer.Write(output.Output);
+            }
+        };
+        try
+        {
+            if (!Directory.Exists(assembliesPath))
+            {
+                Console.Error.WriteLine($"Assembly directory '{assembliesPath}' does not exist.");
+                return 1;
+            }
+
+            session.SetVerbosity(verbosity);
+            Console.WriteLine($"Connecting to {device}...");
+            var connection = await session.Connect(device);
+            if (!connection.Success)
+            {
+                Console.Error.WriteLine($"Connection failed: {connection.Error}");
+                return 1;
+            }
+
+            Console.WriteLine("Deploying managed application (reboot after deployment enabled)...");
+            var result = await session.Deploy(assembliesPath, rebootAfterDeploy: true);
+            if (!result.Success)
+            {
+                Console.Error.WriteLine($"Deployment failed: {result.Error}");
+                return 1;
+            }
+
+            Console.WriteLine("Successfully deployed Preview assemblies and rebooted the device.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Deployment failed: {ex.Message}");
+            return 1;
         }
     }
 
@@ -497,7 +556,7 @@ class Program
             return new BridgeResponse { Id = request.Id, Success = false, Error = "Invalid deploy arguments" };
         }
 
-        var result = await _session.Deploy(args.AssembliesPath);
+        var result = await _session.Deploy(args.AssembliesPath, args.RebootAfterDeploy);
         return new BridgeResponse { Id = request.Id, Success = result.Success, Error = result.Error };
     }
 

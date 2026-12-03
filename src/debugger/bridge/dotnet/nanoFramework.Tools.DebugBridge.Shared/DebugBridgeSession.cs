@@ -3732,7 +3732,7 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Deploy assemblies to the device
     /// </summary>
-    public async Task<DeployResult> Deploy(string assembliesPath)
+    public async Task<DeployResult> Deploy(string assembliesPath, bool rebootAfterDeploy = false)
     {
         if (!_isConnected || _engine == null)
         {
@@ -3802,13 +3802,13 @@ public class DebugBridgeSession : IDisposable
             });
             
             // Deploy using nf-debugger Engine
-            // rebootAfterDeploy: false - we'll manually control execution
+            // Debug launches control execution separately; standalone deployments reboot.
             // skipErase: false - erase before writing for clean deployment
             LogDebug("Starting deployment to device...");
             
             bool result = _engine.DeploymentExecute(
                 assemblies,
-                rebootAfterDeploy: false,  // Don't reboot - we want to start debugging
+                rebootAfterDeploy: rebootAfterDeploy,
                 skipErase: false,
                 progress: progress,
                 log: log);

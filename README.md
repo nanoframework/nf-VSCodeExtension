@@ -60,7 +60,7 @@ Deploy builds the selected project automatically; running Build first is not req
 
 You'll get as well the status of the deployment happening in the Terminal.
 
-Preview (v2) builds and deployments stream to a single **nanoFramework Build & Deploy** terminal, with build output followed by essential deployment progress and errors. Internal bridge diagnostics are hidden by default; set `nanoFramework.deployment.verbosity` to `"information"` or `"debug"` for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, deployment messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
+Preview (v2) builds and deployments reuse the standard interactive **dotnet** terminal, with build output followed by essential deployment progress and errors. The shell prompt remains available after deployment, and later deployments reuse the terminal. Separate terminals are used when build and deployment run in different native/WSL contexts. Standalone Deploy reboots the device to start the application; debug launches retain control of when execution starts. Internal bridge diagnostics are hidden by default; set `nanoFramework.deployment.verbosity` to `"information"` or `"debug"` for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, or terminal shell integration is unavailable, deployment messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
 
 ### Create solutions and projects
 

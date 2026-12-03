@@ -187,6 +187,21 @@ suite('Extension Test Suite', () => {
 		]);
 	});
 
+	test('Requests reboot only for standalone deployment, not debug deployment', async () => {
+		const bridge = new NanoBridge('deployment', 2);
+		const requests: unknown[] = [];
+		Reflect.set(bridge, 'sendCommand', async (_command: string, args: unknown) => {
+			requests.push(args);
+			return { success: true };
+		});
+		await bridge.deploy('app');
+		await bridge.deployWithResult('app', true);
+		assert.deepStrictEqual(requests, [
+			{ assembliesPath: 'app', rebootAfterDeploy: false },
+			{ assembliesPath: 'app', rebootAfterDeploy: true }
+		]);
+	});
+
 		test('Streams Preview deployment progress and diagnostics through bridge shutdown', async () => {
 			const originalInitialize = NanoBridge.prototype.initialize;
 			const originalConnect = NanoBridge.prototype.connect;
@@ -201,7 +216,8 @@ suite('Extension Test Suite', () => {
 				return true;
 			};
 			NanoBridge.prototype.connect = async () => true;
-			NanoBridge.prototype.deployWithResult = async function () {
+			NanoBridge.prototype.deployWithResult = async function (_assembliesPath, rebootAfterDeploy) {
+				assert.strictEqual(rebootAfterDeploy, true);
 				this.emit('output', '[Deploy] Erasing deployment area\n');
 				this.emit('output', '[Deploy] Writing assemblies\n');
 				return { success: true };
@@ -222,7 +238,7 @@ suite('Extension Test Suite', () => {
 					'Deploying managed application...',
 					'[Deploy] Erasing deployment area',
 					'[Deploy] Writing assemblies',
-					'Preview assembly deployment succeeded.',
+					'Preview assembly deployment succeeded. Device reboot requested.',
 					'Bridge shutdown'
 				]);
 				assert.strictEqual(bridges[0].listenerCount('output'), 0);
@@ -265,7 +281,7 @@ suite('Extension Test Suite', () => {
 					assert.ok(error);
 					assert.ok(lines.includes('Runtime diagnostic'));
 					assert.ok(lines.includes(`Deployment failed: ${error}`));
-					assert.strictEqual(lines.includes('Preview assembly deployment succeeded.'), false);
+					assert.strictEqual(lines.some(line => line.startsWith('Preview assembly deployment succeeded.')), false);
 					assert.strictEqual(terminated, true);
 					assert.strictEqual(deployed, stage === 'deploy' || stage === 'exception');
 					if (stage === 'deploy') {
@@ -374,84 +390,103 @@ suite('Extension Test Suite', () => {
 		}
 	});
 
-	test('Keeps Preview build and deployment output in one terminal and skips deployment after build failure', async () => {
+	test('Preserves shell command chaining and failure status without terminal shell integration', async () => {
+		const originalCreateTerminal = vscode.window.createTerminal;
+		const originalShouldUseWsl = Executor.shouldUseWsl;
+		const originalPlatform = os.platform;
+		const terminal = originalCreateTerminal('nanoFramework fallback test');
+		const proxy = new Proxy(terminal, {
+			get: (target, property) => property === 'shellIntegration'
+				? { executeCommand: () => { throw new Error('Shell integration unavailable'); } }
+				: Reflect.get(target, property)
+		});
+		Reflect.set(vscode.window, 'createTerminal', () => proxy);
+		Executor.shouldUseWsl = () => false;
+		os.platform = () => 'darwin';
+		try {
+			const result = await Executor.runInTerminalAndWait(
+				"printf 'Build output\\n' && printf 'Deployment error\\n' >&2 && false",
+				'nf-fallback-test',
+				'build');
+			assert.strictEqual(result.success, false);
+			assert.strictEqual(result.status, 'failure');
+			assert.strictEqual(result.exitCode, 1);
+			assert.strictEqual(result.stdout, 'Build output\n');
+			assert.strictEqual(result.stderr, 'Deployment error\n');
+		} finally {
+			vscode.window.createTerminal = originalCreateTerminal;
+			Executor.shouldUseWsl = originalShouldUseWsl;
+			os.platform = originalPlatform;
+			Executor.onDidCloseTerminal(proxy);
+			terminal.dispose();
+		}
+	});
+
+	test('Reuses the interactive terminal for Preview builds and deployments and stops on failure', async () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nf-build-deploy-output-'));
 		const project = createFamilyProject(directory, 'PreviewApp', '2.0.0-preview.30');
 		const assemblies = path.join(path.dirname(project), 'bin', 'Debug');
 		fs.mkdirSync(path.join(directory, 'nanoFramework', 'v2.0'), { recursive: true });
 		const originalShowTerminal = Executor.shouldShowTerminal;
 		const originalShouldUseWsl = Executor.shouldUseWsl;
-		const originalRunSpawn = Executor.runSpawn;
-		const originalRestore = NuGetService.restorePackagesConfigFiles;
+		const originalPlatform = os.platform;
+		const originalRunInTerminalAndWait = Executor.runInTerminalAndWait;
 		const originalCreateTerminal = vscode.window.createTerminal;
-		const originalInitialize = NanoBridge.prototype.initialize;
-		const originalConnect = NanoBridge.prototype.connect;
-		const originalDeploy = NanoBridge.prototype.deployWithResult;
-		const originalTerminate = NanoBridge.prototype.terminate;
 		const terminals: vscode.Terminal[] = [];
-		const subscriptions: vscode.Disposable[] = [];
-		let transcript = '';
-		let deployed: boolean;
+		const commands: Array<{ command: string; kind: ExecutionKind }> = [];
 		let buildSucceeded = true;
+		let deploySucceeded = true;
 		Executor.shouldShowTerminal = () => true;
-		Executor.shouldUseWsl = kind => kind === 'build';
-		NuGetService.restorePackagesConfigFiles = async () => {};
-		Reflect.set(vscode.window, 'createTerminal', (options: vscode.ExtensionTerminalOptions) => {
-			assert.strictEqual(options.name, 'nanoFramework Build & Deploy');
-			subscriptions.push(options.pty.onDidWrite(text => { transcript += text; }));
-			const terminal = originalCreateTerminal(options);
+		Executor.shouldUseWsl = () => false;
+		os.platform = () => 'darwin';
+		Reflect.set(vscode.window, 'createTerminal', (options: vscode.TerminalOptions | string) => {
+			assert.ok(typeof options === 'string' || !('pty' in options));
+			const terminal = typeof options === 'string'
+				? originalCreateTerminal(options)
+				: originalCreateTerminal(options);
 			terminals.push(terminal);
-			options.pty.open(undefined);
 			return terminal;
 		});
-		Executor.runSpawn = async (_command, _args, _options, kind, output) => {
-			assert.strictEqual(kind, 'build');
-			assert.ok(output);
-			output.append('Build output\r');
-			output.append('\n');
-			fs.mkdirSync(assemblies, { recursive: true });
-			fs.writeFileSync(path.join(assemblies, 'App.pe'), 'NFMRK2');
-			return { success: buildSucceeded, exitCode: buildSucceeded ? 0 : 1 };
+		Executor.runInTerminalAndWait = async (command, terminal, kind = 'tooling') => {
+			commands.push({ command, kind });
+			Executor.runInTerminal('', terminal, kind);
+			if (kind === 'build') {
+				fs.mkdirSync(assemblies, { recursive: true });
+				fs.writeFileSync(path.join(assemblies, 'App.pe'), 'NFMRK2');
+			}
+			const success = kind === 'build' ? buildSucceeded : deploySucceeded;
+			return { success, status: success ? 'success' : 'failure', exitCode: success ? 0 : 1 };
 		};
-		NanoBridge.prototype.initialize = async () => true;
-		NanoBridge.prototype.connect = async () => true;
-		NanoBridge.prototype.deployWithResult = async function () {
-			deployed = true;
-			this.emit('output', '[Deploy] Writing assemblies\n');
-			return { success: true };
-		};
-		NanoBridge.prototype.terminate = async () => {};
 
 		try {
-			for (const success of [true, false]) {
-				transcript = '';
-				deployed = false;
-				buildSucceeded = success;
-				const terminalCount = terminals.length;
+			for (const scenario of [
+				{ build: true, deploy: true },
+				{ build: true, deploy: true },
+				{ build: false, deploy: true },
+				{ build: true, deploy: false }
+			]) {
+				commands.length = 0;
+				buildSucceeded = scenario.build;
+				deploySucceeded = scenario.deploy;
 				await Dotnet.deploy(project, 'COM3', directory, 'Debug');
-				assert.strictEqual(terminals.length, terminalCount + 1);
-				assert.strictEqual(deployed, success);
-				assert.ok(transcript.includes('Build output\r\n'));
-				if (success) {
-					assert.ok(transcript.indexOf('[Deploy] Writing assemblies') > transcript.indexOf('Build output'));
-					assert.ok(transcript.includes('Successfully deployed Preview assemblies to COM3'));
-				} else {
-					assert.ok(transcript.includes('Build FAILED. Deployment aborted.'));
-					assert.ok(!transcript.includes('Successfully deployed'));
+				assert.deepStrictEqual(commands.map(call => call.kind), scenario.build ? ['build', 'deployment'] : ['build']);
+				if (scenario.build) {
+					assert.ok(commands[1].command.includes("'--deploy'"));
+					assert.ok(commands[1].command.includes("'COM3'"));
+					assert.ok(commands[1].command.includes('nanoFramework.Tools.DebugBridge.dll'));
 				}
 			}
+			assert.strictEqual(terminals.length, 1);
 		} finally {
 			Executor.shouldShowTerminal = originalShowTerminal;
 			Executor.shouldUseWsl = originalShouldUseWsl;
-			Executor.runSpawn = originalRunSpawn;
-			NuGetService.restorePackagesConfigFiles = originalRestore;
+			os.platform = originalPlatform;
+			Executor.runInTerminalAndWait = originalRunInTerminalAndWait;
 			vscode.window.createTerminal = originalCreateTerminal;
-			NanoBridge.prototype.initialize = originalInitialize;
-			NanoBridge.prototype.connect = originalConnect;
-			NanoBridge.prototype.deployWithResult = originalDeploy;
-			NanoBridge.prototype.terminate = originalTerminate;
-			subscriptions.forEach(subscription => subscription.dispose());
-			terminals.forEach(terminal => terminal.dispose());
+			terminals.forEach(terminal => {
+				Executor.onDidCloseTerminal(terminal);
+				terminal.dispose();
+			});
 			fs.rmSync(directory, { recursive: true, force: true });
 		}
 	});

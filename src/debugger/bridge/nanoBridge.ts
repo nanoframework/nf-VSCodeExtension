@@ -220,8 +220,8 @@ export class NanoBridge extends EventEmitter {
         return (await this.deployWithResult(assembliesPath)).success;
     }
 
-    public async deployWithResult(assembliesPath: string): Promise<{ success: boolean; error?: string }> {
-        const response = await this.sendCommand('deploy', { assembliesPath: this.toBridgePath(assembliesPath) });
+    public async deployWithResult(assembliesPath: string, rebootAfterDeploy = false): Promise<{ success: boolean; error?: string }> {
+        const response = await this.sendCommand('deploy', { assembliesPath: this.toBridgePath(assembliesPath), rebootAfterDeploy });
         return { success: response?.success || false, error: response?.error };
     }
 
@@ -460,7 +460,7 @@ export class NanoBridge extends EventEmitter {
     /**
      * Get the path to the bridge assembly
      */
-    private getBridgePath(): string {
+    public getBridgePath(): string {
         return path.join(
             __dirname,
             '..',

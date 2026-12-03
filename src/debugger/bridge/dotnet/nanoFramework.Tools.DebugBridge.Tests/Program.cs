@@ -1,8 +1,10 @@
 using System.Text;
+using System.Text.Json;
 using nanoFramework.Tools.Debugger;
 using nanoFramework.Tools.Debugger.Compatibility;
 using nanoFramework.Tools.DebugBridge;
 using nanoFramework.Tools.DebugBridge.Symbols;
+using nanoFramework.Tools.DebugBridge.Commands;
 
 var tests = new (string Name, Action Run)[]
 {
@@ -12,7 +14,8 @@ var tests = new (string Name, Action Run)[]
     ("managed-only assembly", ManagedOnlyAssembly),
     ("concatenated deployment image", ConcatenatedDeploymentImage),
     ("v2 assembly", V2Assembly),
-    ("preview v2 JSON symbols", PreviewV2JsonSymbols)
+    ("preview v2 JSON symbols", PreviewV2JsonSymbols),
+    ("standalone deploy reboot option", StandaloneDeployRebootOption)
 };
 
 foreach (var test in tests)
@@ -39,6 +42,14 @@ static void CompatibleNativeAssembly()
         PeFormat.V2);
 
     Assert(result.IsCompatible, result.FormatMessage());
+}
+
+static void StandaloneDeployRebootOption()
+{
+    var debug = JsonSerializer.Deserialize<DeployArgs>("""{"assembliesPath":"app"}""")!;
+    var standalone = JsonSerializer.Deserialize<DeployArgs>("""{"assembliesPath":"app","rebootAfterDeploy":true}""")!;
+    Assert(!debug.RebootAfterDeploy, "Debug deployments must not reboot before StartExecution.");
+    Assert(standalone.RebootAfterDeploy, "Standalone deployments must request a reboot.");
 }
 
 static void MissingNativeAssembly()
