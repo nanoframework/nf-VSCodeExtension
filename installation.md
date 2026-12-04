@@ -166,5 +166,9 @@ Native bindings for `serialport` are automatically downloaded during `npm instal
 ## Updating the dependencies
 
 The extension depends on .NET **nanoFramework** msbuild components provided by the [VS extension](https://github.com/nanoframework/vs-extension).
-To update to a new version go to the [build.ps1](scripts/build.ps1) and set the `$vsExtensionVersion` variable to the desired Git tag.
+Both SDK families use versioned VSIX downloads and SHA-256 checksums pinned in
+the `$vsExtensions` array in [build.ps1](scripts/build.ps1). The v2 preview
+download does not use the Gallery's mutable latest-version metadata.
+To update either family, update its `Version`, `Url`, and `Sha256` together.
+The v2 VSIX manifest must also match its configured `GalleryId` and version.
 Make sure to commit these update changes in an individual commit to the upstream repository.
