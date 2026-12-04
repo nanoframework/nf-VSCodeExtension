@@ -1,8 +1,10 @@
 using System.Text;
+using System.Text.Json;
 using nanoFramework.Tools.Debugger;
 using nanoFramework.Tools.Debugger.Compatibility;
 using nanoFramework.Tools.DebugBridge;
 using nanoFramework.Tools.DebugBridge.Symbols;
+using nanoFramework.Tools.DebugBridge.Commands;
 
 var tests = new (string Name, Action Run)[]
 {
@@ -12,7 +14,11 @@ var tests = new (string Name, Action Run)[]
     ("managed-only assembly", ManagedOnlyAssembly),
     ("concatenated deployment image", ConcatenatedDeploymentImage),
     ("v2 assembly", V2Assembly),
-    ("preview v2 JSON symbols", PreviewV2JsonSymbols)
+    ("preview v2 JSON symbols", PreviewV2JsonSymbols),
+    ("standalone deploy reboot option", StandaloneDeployRebootOption),
+    ("confirmed reboot retry and reset fallback", ConfirmedRebootRetryAndFallback),
+    ("unconfirmed reboot never reports success", UnconfirmedReboot),
+    ("reboot communication failures are reported and retried", RebootCommunicationFailures)
 };
 
 foreach (var test in tests)
@@ -39,6 +45,83 @@ static void CompatibleNativeAssembly()
         PeFormat.V2);
 
     Assert(result.IsCompatible, result.FormatMessage());
+}
+
+static void StandaloneDeployRebootOption()
+{
+    var debug = JsonSerializer.Deserialize<DeployArgs>("""{"assembliesPath":"app"}""")!;
+    var standalone = JsonSerializer.Deserialize<DeployArgs>("""{"assembliesPath":"app","rebootAfterDeploy":true}""")!;
+    Assert(!debug.RebootAfterDeploy, "Debug deployments must not reboot before StartExecution.");
+    Assert(standalone.RebootAfterDeploy, "Standalone deployments must request a reboot.");
+}
+
+static void ConfirmedRebootRetryAndFallback()
+{
+    var scenarios = new (bool[] Replies, RebootOptions[] Requests)[]
+    {
+        ([true], [RebootOptions.ClrOnly]),
+        ([false, true], [RebootOptions.ClrOnly, RebootOptions.ClrOnly]),
+        ([false, false, false, true], [RebootOptions.ClrOnly, RebootOptions.ClrOnly, RebootOptions.ClrOnly, RebootOptions.NormalReboot]),
+        ([false, false, false, false, true], [RebootOptions.ClrOnly, RebootOptions.ClrOnly, RebootOptions.ClrOnly, RebootOptions.NormalReboot, RebootOptions.ClrOnly])
+    };
+    foreach (var scenario in scenarios)
+    {
+        var replies = new Queue<bool>(scenario.Replies);
+        var requests = new List<RebootOptions>();
+        var messages = new List<string>();
+        var result = DebugBridgeSession.RebootWithRetry(
+            options =>
+            {
+                requests.Add(options);
+                return replies.Dequeue();
+            },
+            () => true,
+            messages.Add,
+            () => Task.CompletedTask).GetAwaiter().GetResult();
+
+        Assert(result, string.Join("\n", messages));
+        Assert(requests.SequenceEqual(scenario.Requests), $"Unexpected reboot attempts: {string.Join(", ", requests)}");
+        Assert(messages.Last().StartsWith("Device reboot confirmed", StringComparison.Ordinal), string.Join("\n", messages));
+    }
+}
+
+static void UnconfirmedReboot()
+{
+    foreach (var canReconnect in new[] { true, false })
+    {
+        var requests = new List<RebootOptions>();
+        var messages = new List<string>();
+        var result = DebugBridgeSession.RebootWithRetry(
+            options =>
+            {
+                requests.Add(options);
+                return false;
+            },
+            () => canReconnect,
+            messages.Add,
+            () => Task.CompletedTask).GetAwaiter().GetResult();
+
+        Assert(!result, "An unconfirmed reboot was reported as successful.");
+        Assert(requests.Count == (canReconnect ? 5 : 4), "Reboot retries were not bounded.");
+        Assert(requests.Contains(RebootOptions.NormalReboot), "Full CPU reset was not attempted.");
+        Assert(!messages.Any(message => message.StartsWith("Device reboot confirmed", StringComparison.Ordinal)), string.Join("\n", messages));
+        Assert(messages.Last().Contains("RESET button", StringComparison.Ordinal), string.Join("\n", messages));
+    }
+}
+
+static void RebootCommunicationFailures()
+{
+    var attempts = 0;
+    var messages = new List<string>();
+    var result = DebugBridgeSession.RebootWithRetry(
+        _ => ++attempts == 1 ? throw new IOException("USB connection lost") : true,
+        () => throw new IOException("Device not ready"),
+        messages.Add,
+        () => Task.CompletedTask).GetAwaiter().GetResult();
+
+    Assert(result && attempts == 2, "A transient communication failure was not retried.");
+    Assert(messages.Any(message => message.Contains("USB connection lost", StringComparison.Ordinal)), "Reboot error was not reported.");
+    Assert(messages.Any(message => message.Contains("Device not ready", StringComparison.Ordinal)), "Reconnect error was not reported.");
 }
 
 static void MissingNativeAssembly()

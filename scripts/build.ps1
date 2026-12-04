@@ -77,7 +77,9 @@ $vsExtensions = @(
     @{
         Family = "v2"
         GalleryId = "bf694e17-fa5f-4877-9317-6d3664b2689a"
-        VersionPrefix = "2022.14.2."
+        Version = "v2022.14.4.1"
+        Url = "https://www.vsixgallery.com/extensions/bf694e17-fa5f-4877-9317-6d3664b2689a/.NET%20nanoFramework%20Extension%20v2022.14.4.1.vsix"
+        Sha256 = "3DDD1A26B8970E4A773370EFAECBDD0C643789BC3CAB4718F438E925BF5ABDE6"
         SdkVersion = "v2.0"
     }
 )
@@ -130,17 +132,6 @@ try {
     }
 
     foreach ($extension in $vsExtensions) {
-        if ($extension.GalleryId) {
-            $galleryMetadata = Invoke-RestMethod -Uri "https://www.vsixgallery.com/api/$($extension.GalleryId)"
-            if ($galleryMetadata.id -ne $extension.GalleryId -or
-                -not $galleryMetadata.version.StartsWith($extension.VersionPrefix)) {
-                throw "VSIX Gallery returned unexpected metadata for $($extension.Family) VS2022 Extension."
-            }
-
-            $extension.Version = "v$($galleryMetadata.version)"
-            $extension.Url = [Uri]::new([Uri]"https://www.vsixgallery.com", $galleryMetadata.downloadLink).AbsoluteUri
-        }
-
         $archivePath = Join-Path $outputDirectory "$($extension.Family)-templates.zip"
         $extractPath = Join-Path $outputDirectory "$($extension.Family)-extension"
         $templateDestination = Join-Path $utilsDir "projectTemplates/$($extension.Family)"
@@ -172,8 +163,8 @@ try {
             [xml]$manifest = Get-Content $manifestPath.FullName
             $identity = $manifest.PackageManifest.Metadata.Identity
             if ($identity.Id -ne $extension.GalleryId -or
-                $identity.Version -ne $galleryMetadata.version) {
-                throw "The downloaded $($extension.Family) VS2022 Extension does not match the VSIX Gallery metadata."
+                $identity.Version -ne $extension.Version.TrimStart('v')) {
+                throw "The downloaded $($extension.Family) VS2022 Extension does not match the pinned identity and version."
             }
         }
 

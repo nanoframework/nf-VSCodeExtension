@@ -220,6 +220,19 @@ export class Executor {
         const targetTerminal = this.terminals[terminalId];
         targetTerminal.show();
 
+        const runWithoutShellIntegration = async (): Promise<TerminalExecutionResult> => {
+            const nativeWindows = os.platform() === 'win32' && !useWsl;
+            const result = await this.runSpawn(
+                nativeWindows ? 'powershell.exe' : 'bash',
+                nativeWindows
+                    ? ['-NoProfile', '-NonInteractive', '-Command',
+                        `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = $null; try { ${command}; if ($null -eq $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE } catch { Write-Error $_ -ErrorAction Continue; exit 1 }`]
+                    : ['-lc', command],
+                undefined,
+                kind);
+            return { ...result, status: result.success ? 'success' : 'failure' };
+        };
+
         const shellIntegration = targetTerminal.shellIntegration || await new Promise<vscode.TerminalShellIntegration | undefined>((resolve) => {
             const timeout = setTimeout(() => {
                 subscription.dispose();
@@ -235,8 +248,7 @@ export class Executor {
         });
 
         if (!shellIntegration) {
-            const result = await this.runHidden(command, kind);
-            return { ...result, status: result.success ? 'success' : 'failure' };
+            return runWithoutShellIntegration();
         }
 
         let execution: vscode.TerminalShellExecution;
@@ -244,8 +256,7 @@ export class Executor {
             execution = shellIntegration.executeCommand(
                 useWsl ? this.getWslShellCommand(command, process.cwd()) : command);
         } catch {
-            const result = await this.runHidden(command, kind);
-            return { ...result, status: result.success ? 'success' : 'failure' };
+            return runWithoutShellIntegration();
         }
 
         return new Promise((resolve) => {

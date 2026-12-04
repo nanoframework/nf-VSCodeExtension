@@ -12,7 +12,7 @@ import * as path from "path";
 import * as os from 'os';
 import * as fs from 'fs';
 import * as https from 'https';
-import { Executor } from "./executor";
+import { ExecutionResult, Executor } from "./executor";
 import * as cp from 'child_process';
 import * as vscode from 'vscode';
 import { isProjectFile, isSolutionFile } from './utils';
@@ -67,43 +67,36 @@ function hasPeAssemblies(assembliesPath: string): boolean {
 
 type DeploymentOutput = Pick<vscode.OutputChannel, 'appendLine'>;
 
-function createDeploymentTerminal(): DeploymentOutput & Pick<vscode.OutputChannel, 'append'> {
-    const writeEmitter = new vscode.EventEmitter<string>();
-    let opened = false;
-    let pending = '';
-    let endsWithCarriageReturn = false;
-    const terminal = vscode.window.createTerminal({
-        name: 'nanoFramework Build & Deploy',
-        pty: {
-            onDidWrite: writeEmitter.event,
-            open: () => {
-                opened = true;
-                writeEmitter.fire(pending);
-                pending = '';
-            },
-            close: () => {
-                pending = '';
-                writeEmitter.dispose();
-            }
+function showCapturedTerminalOutput(result: ExecutionResult, output?: DeploymentOutput): void {
+    if (result.stdout || result.stderr) {
+        const channel = output ?? getBuildOutputChannel();
+        if (result.stdout) {
+            channel.appendLine(result.stdout);
         }
-    });
-    terminal.show(true);
-    const append = (text: string) => {
-        if (!text) {
-            return;
+        if (result.stderr) {
+            channel.appendLine(result.stderr);
         }
-        let normalized = text.replace(/\r?\n/g, '\r\n');
-        if (endsWithCarriageReturn && text.startsWith('\n')) {
-            normalized = normalized.slice(1);
+        if (!output) {
+            getBuildOutputChannel().show(true);
         }
-        endsWithCarriageReturn = text.endsWith('\r');
-        if (opened) {
-            writeEmitter.fire(normalized);
-        } else {
-            pending += normalized;
-        }
-    };
-    return { append, appendLine: text => append(text + '\n') };
+    }
+}
+
+async function runPreviewTerminalCommand(command: string, kind: 'build' | 'deployment'): Promise<string | null> {
+    const result = await Executor.runInTerminalAndWait(command, 'dotnet', kind);
+    // Shell integration may be unavailable, in which case Executor captures the output.
+    showCapturedTerminalOutput(result);
+    return result.success ? null : result.stderr || `Preview ${kind} failed: ${result.status} (exit code ${result.exitCode ?? 'unknown'}).`;
+}
+
+function getPreviewDeployCommand(assembliesPath: string, serialPath: string): string {
+    const bridge = new NanoBridge('deployment', 2);
+    const verbosity = vscode.workspace.getConfiguration('nanoFramework').get<string>('deployment.verbosity', 'none');
+    const nativeWindows = os.platform() === 'win32' && !Executor.shouldUseWsl('deployment');
+    const quote = (value: string) => nativeWindows
+        ? `'${value.replace(/'/g, "''")}'`
+        : `'${value.replace(/'/g, `'"'"'`)}'`;
+    return `dotnet ${[bridge.getBridgePath(), '--deploy', assembliesPath, serialPath, verbosity].map(quote).join(' ')}`;
 }
 
 export async function deployPreviewAssemblies(
@@ -135,11 +128,11 @@ export async function deployPreviewAssemblies(
         }
 
         output.appendLine('Deploying managed application...');
-        const result = await bridge.deployWithResult(assembliesPath);
+        const result = await bridge.deployWithResult(assembliesPath, true);
         if (!result.success) {
             return failure(result.error || 'Deployment failed.');
         }
-        output.appendLine('Preview assembly deployment succeeded.');
+        output.appendLine('Preview assembly deployment succeeded. Device reboot confirmed.');
         return null;
     } catch (error) {
         return failure(error instanceof Error ? error.message : String(error));
@@ -196,7 +189,7 @@ function buildNanoffDeployCommands(
     return commands;
 }
 
-async function deployContentFiles(
+export async function deployContentFiles(
     fileUri: string,
     configuration: string,
     serialPath: string,
@@ -218,6 +211,7 @@ async function deployContentFiles(
     output?.appendLine(`Content deployment command: ${command}`);
     if (visible) {
         const result = await Executor.runInTerminalAndWait(command, 'dotnet', 'deployment');
+        showCapturedTerminalOutput(result, output);
         return result.success ? null : result.stderr || `Content deployment failed with exit code ${result.exitCode ?? 'unknown'}.`;
     }
 
@@ -1002,29 +996,18 @@ export class Dotnet {
         const showTerminal = Executor.shouldShowTerminal();
 
         if (showTerminal) {
-            let previewOutput: ReturnType<typeof createDeploymentTerminal> | undefined;
+            const isPreview = getProjectFamily(buildTarget) === 2;
             const runBuild = async (command: string): Promise<boolean> => {
-                if (getProjectFamily(buildTarget) !== 2) {
+                if (!isPreview) {
                     Executor.runInTerminal(command, 'dotnet', 'build');
                     return true;
                 }
 
-                previewOutput = createDeploymentTerminal();
-                previewOutput.appendLine('=== nanoFramework Build & Deploy ===');
-                const nativeWindows = isNativeWindowsBuild();
-                const result = await Executor.runSpawn(
-                    nativeWindows ? 'powershell.exe' : 'bash',
-                    nativeWindows
-                        ? ['-NoProfile', '-NonInteractive', '-Command', `${command}; exit $LASTEXITCODE`]
-                        : ['-lc', command],
-                    undefined,
-                    'build',
-                    previewOutput);
-                if (!result.success) {
-                    previewOutput.appendLine('Build FAILED. Deployment aborted.');
-                    vscode.window.showErrorMessage('Build failed. See the nanoFramework Build & Deploy terminal for details.');
+                const error = await runPreviewTerminalCommand(command, 'build');
+                if (error) {
+                    vscode.window.showErrorMessage(`Build failed. Deployment aborted. ${error}`);
                 }
-                return result.success;
+                return error === null;
             };
             // Preview builds stream into the same terminal used for deployment.
             if (isNativeWindowsBuild()) {
@@ -1121,29 +1104,25 @@ export class Dotnet {
                 return [];
             };
 
-            if (previewOutput) {
+            if (isPreview) {
                 const assembliesPath = getAssembliesPath(buildTarget, configuration, deployProjectDir);
                 if (currentDeployId !== thisDeployId) {
-                    previewOutput.appendLine('Deploy cancelled - a newer deploy was started.');
+                    console.log('Deploy cancelled - a newer deploy was started.');
                     return;
                 }
                 if (!hasPeAssemblies(assembliesPath)) {
                     const error = 'No .pe assemblies found after the Preview build finished. Make sure the build completed successfully.';
-                    previewOutput.appendLine(error);
                     vscode.window.showErrorMessage(error);
                     return;
                 }
 
-                const output = previewOutput;
-                const deploymentError = await deployPreviewAssemblies(assembliesPath, serialPath, output)
-                    || await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, false, output);
+                const deploymentError = await runPreviewTerminalCommand(getPreviewDeployCommand(assembliesPath, serialPath), 'deployment')
+                    || await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, true);
                 if (deploymentError) {
-                    output.appendLine(`Deploy failed: ${deploymentError}`);
                     vscode.window.showErrorMessage(deploymentError);
                     return;
                 }
 
-                output.appendLine(`Successfully deployed Preview assemblies to ${serialPath}`);
                 vscode.window.showInformationMessage(`Successfully deployed Preview assemblies to ${serialPath}`);
                 return;
             }

@@ -198,6 +198,9 @@ public class DeployArgs
     /// </summary>
     [JsonPropertyName("assembliesPath")]
     public string AssembliesPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("rebootAfterDeploy")]
+    public bool RebootAfterDeploy { get; set; }
 }
 
 /// <summary>
