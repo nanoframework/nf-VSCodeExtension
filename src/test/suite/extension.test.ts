@@ -238,7 +238,7 @@ suite('Extension Test Suite', () => {
 					'Deploying managed application...',
 					'[Deploy] Erasing deployment area',
 					'[Deploy] Writing assemblies',
-					'Preview assembly deployment succeeded. Device reboot requested.',
+					'Preview assembly deployment succeeded. Device reboot confirmed.',
 					'Bridge shutdown'
 				]);
 				assert.strictEqual(bridges[0].listenerCount('output'), 0);
@@ -257,7 +257,7 @@ suite('Extension Test Suite', () => {
 			const originalTerminate = NanoBridge.prototype.terminate;
 
 			try {
-				for (const stage of ['initialize', 'connect', 'deploy', 'exception']) {
+				for (const stage of ['initialize', 'connect', 'deploy', 'reboot', 'exception']) {
 					const lines: string[] = [];
 					let terminated = false;
 					let deployed = false;
@@ -271,6 +271,9 @@ suite('Extension Test Suite', () => {
 						if (stage === 'exception') {
 							throw new Error('Device disconnected');
 						}
+						if (stage === 'reboot') {
+							return { success: false, error: 'Assemblies were deployed, but the device reboot could not be confirmed. Press RESET.' };
+						}
 						return { success: false, error: 'Native library mismatch' };
 					};
 					NanoBridge.prototype.terminate = async () => { terminated = true; };
@@ -283,12 +286,15 @@ suite('Extension Test Suite', () => {
 					assert.ok(lines.includes(`Deployment failed: ${error}`));
 					assert.strictEqual(lines.some(line => line.startsWith('Preview assembly deployment succeeded.')), false);
 					assert.strictEqual(terminated, true);
-					assert.strictEqual(deployed, stage === 'deploy' || stage === 'exception');
+					assert.strictEqual(deployed, stage === 'deploy' || stage === 'reboot' || stage === 'exception');
 					if (stage === 'deploy') {
 						assert.strictEqual(error, 'Native library mismatch');
 					}
 					if (stage === 'exception') {
 						assert.strictEqual(error, 'Device disconnected');
+					}
+					if (stage === 'reboot') {
+						assert.match(error || '', /reboot could not be confirmed.*RESET/);
 					}
 				}
 			} finally {

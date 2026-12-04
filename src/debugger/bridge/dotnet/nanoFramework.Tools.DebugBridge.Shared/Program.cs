@@ -114,7 +114,7 @@ class Program
                 return 1;
             }
 
-            Console.WriteLine("Successfully deployed Preview assemblies and rebooted the device.");
+            Console.WriteLine("Successfully deployed Preview assemblies. Device reboot confirmed.");
             return 0;
         }
         catch (Exception ex)

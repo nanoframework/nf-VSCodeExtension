@@ -132,7 +132,7 @@ export async function deployPreviewAssemblies(
         if (!result.success) {
             return failure(result.error || 'Deployment failed.');
         }
-        output.appendLine('Preview assembly deployment succeeded. Device reboot requested.');
+        output.appendLine('Preview assembly deployment succeeded. Device reboot confirmed.');
         return null;
     } catch (error) {
         return failure(error instanceof Error ? error.message : String(error));

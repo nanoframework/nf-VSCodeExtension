@@ -221,7 +221,7 @@ export class NanoBridge extends EventEmitter {
     }
 
     public async deployWithResult(assembliesPath: string, rebootAfterDeploy = false): Promise<{ success: boolean; error?: string }> {
-        const response = await this.sendCommand('deploy', { assembliesPath: this.toBridgePath(assembliesPath), rebootAfterDeploy });
+        const response = await this.sendCommand('deploy', { assembliesPath: this.toBridgePath(assembliesPath), rebootAfterDeploy }, rebootAfterDeploy ? 300000 : 30000);
         return { success: response?.success || false, error: response?.error };
     }
 
@@ -476,7 +476,7 @@ export class NanoBridge extends EventEmitter {
      * Send a command to the bridge
      */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    private async sendCommand(command: string, args: any): Promise<BridgeResponse | null> {
+    private async sendCommand(command: string, args: any, timeoutMs = 30000): Promise<BridgeResponse | null> {
         return new Promise((resolve, reject) => {
             if (!this._process || !this._process.stdin) {
                 resolve(null);
@@ -496,13 +496,13 @@ export class NanoBridge extends EventEmitter {
             this.log(`Sending: ${json.trim()}`);
             this._process.stdin.write(json);
 
-            // Timeout after 30 seconds
+            // Deployment can include flash writes and several reboot-confirmation waits.
             setTimeout(() => {
                 if (this._pendingRequests.has(id)) {
                     this._pendingRequests.delete(id);
                     resolve(null);
                 }
-            }, 30000);
+            }, timeoutMs);
         });
     }
 

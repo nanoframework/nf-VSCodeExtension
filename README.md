@@ -62,6 +62,8 @@ You'll get as well the status of the deployment happening in the Terminal.
 
 Preview (v2) builds and deployments reuse the standard interactive **dotnet** terminal, with build output followed by essential deployment progress and errors. The shell prompt remains available after deployment, and later deployments reuse the terminal. Separate terminals are used when build and deployment run in different native/WSL contexts. Standalone Deploy reboots the device to start the application; debug launches retain control of when execution starts. Internal bridge diagnostics are hidden by default; set `nanoFramework.deployment.verbosity` to `"information"` or `"debug"` for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, or terminal shell integration is unavailable, deployment messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
 
+Preview deployment checks reboot confirmation from the device. It retries CLR-only restart up to three times, reconnecting between retries, then tries a full CPU reset (`NormalReboot`) and one final CLR restart after reconnecting. Each attempt reports whether confirmation was received. If all attempts remain unconfirmed, deployment reports that the assemblies were written but reboot could not be confirmed, and asks you to press RESET manually. A full CPU reset is requested through the firmware protocol; the extension does not toggle board-specific USB DTR/RTS reset lines. Reboot confirmation does not verify that application startup completed successfully.
+
 ### Create solutions and projects
 
 To create a solution, you can select any folder on your workspace, right click and select the create solution option.
