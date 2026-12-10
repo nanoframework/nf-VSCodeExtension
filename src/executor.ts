@@ -199,7 +199,7 @@ export class Executor {
         if (this.terminals[terminalId] === undefined ) {
             this.terminals[terminalId] = useWsl
                 ? vscode.window.createTerminal({ name: `${terminal} ${kind} (WSL)`, shellPath: 'wsl.exe' })
-                : vscode.window.createTerminal(terminal);
+                : vscode.window.createTerminal({ name: terminal, shellPath: os.platform() === 'win32' ? 'powershell.exe' : 'bash' });
         }
         this.terminals[terminalId].show();
         this.terminals[terminalId].sendText(useWsl ? this.getWslShellCommand(command, process.cwd()) : command);
@@ -214,7 +214,7 @@ export class Executor {
         if (this.terminals[terminalId] === undefined) {
             this.terminals[terminalId] = useWsl
                 ? vscode.window.createTerminal({ name: `${terminal} ${kind} (WSL)`, shellPath: 'wsl.exe' })
-                : vscode.window.createTerminal(terminal);
+                : vscode.window.createTerminal({ name: terminal, shellPath: os.platform() === 'win32' ? 'powershell.exe' : 'bash' });
         }
 
         const targetTerminal = this.terminals[terminalId];

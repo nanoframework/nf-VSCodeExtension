@@ -201,6 +201,9 @@ public class DeployArgs
 
     [JsonPropertyName("rebootAfterDeploy")]
     public bool RebootAfterDeploy { get; set; }
+
+    [JsonPropertyName("startAfterDeploy")]
+    public bool StartAfterDeploy { get; set; }
 }
 
 /// <summary>

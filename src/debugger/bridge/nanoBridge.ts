@@ -220,8 +220,8 @@ export class NanoBridge extends EventEmitter {
         return (await this.deployWithResult(assembliesPath)).success;
     }
 
-    public async deployWithResult(assembliesPath: string, rebootAfterDeploy = false): Promise<{ success: boolean; error?: string }> {
-        const response = await this.sendCommand('deploy', { assembliesPath: this.toBridgePath(assembliesPath), rebootAfterDeploy }, rebootAfterDeploy ? 300000 : 30000);
+    public async deployWithResult(assembliesPath: string, rebootAfterDeploy = false, startAfterDeploy = false): Promise<{ success: boolean; error?: string }> {
+        const response = await this.sendCommand('deploy', { assembliesPath: this.toBridgePath(assembliesPath), rebootAfterDeploy, startAfterDeploy }, rebootAfterDeploy ? 300000 : 30000);
         return { success: response?.success || false, error: response?.error };
     }
 

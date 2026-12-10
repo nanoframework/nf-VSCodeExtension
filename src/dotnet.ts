@@ -96,14 +96,16 @@ function getPreviewDeployCommand(assembliesPath: string, serialPath: string): st
     const quote = (value: string) => nativeWindows
         ? `'${value.replace(/'/g, "''")}'`
         : `'${value.replace(/'/g, `'"'"'`)}'`;
-    return `dotnet ${[bridge.getBridgePath(), '--deploy', assembliesPath, serialPath, verbosity].map(quote).join(' ')}`;
+    const startAfterDeploy = vscode.workspace.getConfiguration('nanoFramework').get<boolean>('deployment.startAfterDeploy', true);
+    return `dotnet ${[bridge.getBridgePath(), '--deploy', assembliesPath, serialPath, verbosity, String(startAfterDeploy)].map(quote).join(' ')}`;
 }
 
 export async function deployPreviewAssemblies(
     assembliesPath: string,
     serialPath: string,
     output: DeploymentOutput,
-    verbosity = vscode.workspace.getConfiguration('nanoFramework').get<string>('deployment.verbosity', 'none')
+    verbosity = vscode.workspace.getConfiguration('nanoFramework').get<string>('deployment.verbosity', 'none'),
+    startAfterDeploy = vscode.workspace.getConfiguration('nanoFramework').get<boolean>('deployment.startAfterDeploy', true)
 ): Promise<string | null> {
     const bridge = new NanoBridge('deployment', 2);
     const onOutput = (text: string) => {
@@ -128,7 +130,7 @@ export async function deployPreviewAssemblies(
         }
 
         output.appendLine('Deploying managed application...');
-        const result = await bridge.deployWithResult(assembliesPath, true);
+        const result = await bridge.deployWithResult(assembliesPath, true, startAfterDeploy);
         if (!result.success) {
             return failure(result.error || 'Deployment failed.');
         }
@@ -195,7 +197,8 @@ export async function deployContentFiles(
     serialPath: string,
     deployProjectDir: string | undefined,
     visible: boolean,
-    output?: DeploymentOutput
+    output?: DeploymentOutput,
+    isCurrentDeployment?: () => boolean
 ): Promise<string | null> {
     const fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir);
     if (!fileDeploymentJsonPath) {
@@ -203,6 +206,9 @@ export async function deployContentFiles(
     }
 
     const nanoffMajorVersion = await getNanoffMajorVersion();
+    if (isCurrentDeployment && !isCurrentDeployment()) {
+        return 'Deploy cancelled - a newer deploy was started.';
+    }
     if (nanoffMajorVersion === null) {
         return 'Could not detect the installed nanoff version for content-file deployment.';
     }
@@ -1117,7 +1123,12 @@ export class Dotnet {
                 }
 
                 const deploymentError = await runPreviewTerminalCommand(getPreviewDeployCommand(assembliesPath, serialPath), 'deployment')
-                    || await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, true);
+                    || await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, true, undefined,
+                        () => currentDeployId === thisDeployId);
+                if (currentDeployId !== thisDeployId) {
+                    console.log('Deploy cancelled - a newer deploy was started.');
+                    return;
+                }
                 if (deploymentError) {
                     vscode.window.showErrorMessage(deploymentError);
                     return;
@@ -1331,7 +1342,12 @@ export class Dotnet {
 
                         progress.report({ message: 'Deploying Preview assemblies...' });
                         const deploymentError = await deployPreviewAssemblies(assembliesPath, serialPath, outChannel)
-                            || await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, false, outChannel);
+                            || await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, false, outChannel,
+                                () => currentDeployId === thisDeployId);
+                        if (currentDeployId !== thisDeployId) {
+                            outChannel.appendLine('Deploy cancelled - a newer deploy was started.');
+                            return;
+                        }
                         if (deploymentError) {
                             outChannel.appendLine(`Deploy failed: ${deploymentError}`);
                             outChannel.show(true);

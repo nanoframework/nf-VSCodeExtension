@@ -16,6 +16,8 @@ var tests = new (string Name, Action Run)[]
     ("v2 assembly", V2Assembly),
     ("preview v2 JSON symbols", PreviewV2JsonSymbols),
     ("standalone deploy reboot option", StandaloneDeployRebootOption),
+    ("optional application startup after confirmed reboot", OptionalApplicationStartup),
+    ("wait for debugger across reboot retries", WaitForDebuggerRetries),
     ("confirmed reboot retry and reset fallback", ConfirmedRebootRetryAndFallback),
     ("unconfirmed reboot never reports success", UnconfirmedReboot),
     ("reboot communication failures are reported and retried", RebootCommunicationFailures)
@@ -83,6 +85,47 @@ static void ConfirmedRebootRetryAndFallback()
         Assert(requests.SequenceEqual(scenario.Requests), $"Unexpected reboot attempts: {string.Join(", ", requests)}");
         Assert(messages.Last().StartsWith("Device reboot confirmed", StringComparison.Ordinal), string.Join("\n", messages));
     }
+}
+
+static void OptionalApplicationStartup()
+{
+    foreach (var scenario in new[]
+    {
+        (Start: false, Reboot: true, Resume: true, Success: true, Calls: 0),
+        (Start: true, Reboot: true, Resume: true, Success: true, Calls: 1),
+        (Start: true, Reboot: false, Resume: true, Success: false, Calls: 0),
+        (Start: true, Reboot: true, Resume: false, Success: false, Calls: 1)
+    })
+    {
+        int calls = 0;
+        var messages = new List<string>();
+        var result = DebugBridgeSession.CompleteDeploymentReboot(
+            scenario.Start,
+            () => Task.FromResult(scenario.Reboot),
+            () => { calls++; return scenario.Resume; },
+            messages.Add).GetAwaiter().GetResult();
+        Assert(result.Success == scenario.Success, $"Unexpected result: {result.Error}");
+        Assert(calls == scenario.Calls, "Application resumed without startup enabled and a confirmed reboot.");
+        Assert(messages.Contains("Application execution resumed.") == (scenario.Start && scenario.Success),
+            "Application startup success was incorrectly reported.");
+        Assert(result.Success || !string.IsNullOrEmpty(result.Error), "Failure must include a diagnostic.");
+    }
+}
+
+static void WaitForDebuggerRetries()
+{
+    var requests = new List<RebootOptions>();
+    var result = DebugBridgeSession.RebootWithRetry(
+        options => { requests.Add(options); return false; },
+        () => true,
+        _ => { },
+        () => Task.CompletedTask,
+        waitForDebugger: true).GetAwaiter().GetResult();
+    Assert(!result && requests.Count == 5, "Expected bounded reboot retries.");
+    Assert(requests.All(options => (options & RebootOptions.WaitForDebugger) != 0),
+        "Every reboot attempt must preserve the wait-for-debugger request.");
+    Assert(requests[3] == (RebootOptions.NormalReboot | RebootOptions.WaitForDebugger),
+        "CPU reset fallback must also wait for the debugger.");
 }
 
 static void UnconfirmedReboot()

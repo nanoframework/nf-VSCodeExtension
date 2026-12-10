@@ -3732,7 +3732,7 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Deploy assemblies to the device
     /// </summary>
-    public async Task<DeployResult> Deploy(string assembliesPath, bool rebootAfterDeploy = false)
+    public async Task<DeployResult> Deploy(string assembliesPath, bool rebootAfterDeploy = false, bool startAfterDeploy = false)
     {
         if (!_isConnected || _engine == null)
         {
@@ -3815,11 +3815,26 @@ public class DebugBridgeSession : IDisposable
             
             if (result)
             {
-                if (rebootAfterDeploy && !await RebootWithRetry())
+                if (rebootAfterDeploy)
                 {
-                    const string error = "Assemblies were deployed, but the device reboot could not be confirmed. Press the device RESET button to start the application.";
-                    LogError(error);
-                    return new DeployResult(false, error);
+                    var rebootResult = await CompleteDeploymentReboot(
+                        startAfterDeploy,
+                        () => RebootWithRetry(waitForDebugger: true),
+                        () =>
+                        {
+                            if (!_engine.Connect(5000, true, true))
+                            {
+                                LogError("Could not reconnect to start the application after reboot.");
+                                return false;
+                            }
+                            return _engine.ResumeExecution();
+                        },
+                        LogAlways);
+                    if (!rebootResult.Success)
+                    {
+                        LogError(rebootResult.Error!);
+                        return rebootResult;
+                    }
                 }
 
                 LogAlways("Deployment completed successfully");
@@ -3844,7 +3859,32 @@ public class DebugBridgeSession : IDisposable
         }
     }
 
-    private Task<bool> RebootWithRetry()
+    internal static async Task<DeployResult> CompleteDeploymentReboot(
+        bool startApplication,
+        Func<Task<bool>> reboot,
+        Func<bool> resumeExecution,
+        Action<string> log)
+    {
+        if (!await reboot())
+        {
+            return new DeployResult(false, "Assemblies were deployed, but the device reboot could not be confirmed. Check the connection or press the device RESET button manually.");
+        }
+        if (!startApplication)
+        {
+            log("Device reboot confirmed. Application startup disabled; wait-for-debugger requested.");
+            return new DeployResult(true);
+        }
+
+        log("Starting application after reboot...");
+        if (!resumeExecution())
+        {
+            return new DeployResult(false, "Assemblies were deployed and reboot confirmed, but application execution could not be resumed.");
+        }
+        log("Application execution resumed.");
+        return new DeployResult(true);
+    }
+
+    private Task<bool> RebootWithRetry(bool waitForDebugger = false)
     {
         var engine = _engine;
         if (engine == null)
@@ -3857,21 +3897,23 @@ public class DebugBridgeSession : IDisposable
             options => engine.RebootDevice(options),
             () => engine.Connect(5000, true, true),
             LogAlways,
-            () => Task.Delay(1000));
+            () => Task.Delay(1000),
+            waitForDebugger);
     }
 
     internal static async Task<bool> RebootWithRetry(
         Func<RebootOptions, bool> reboot,
         Func<bool> reconnect,
         Action<string> log,
-        Func<Task> waitBeforeRetry)
+        Func<Task> waitBeforeRetry,
+        bool waitForDebugger = false)
     {
         bool TryReboot(RebootOptions options, string description)
         {
             log($"Rebooting device: {description}...");
             try
             {
-                if (reboot(options))
+                if (reboot(waitForDebugger ? options | RebootOptions.WaitForDebugger : options))
                 {
                     log($"Device reboot confirmed ({description}).");
                     return true;
@@ -4000,7 +4042,7 @@ public class DebugBridgeSession : IDisposable
                 LogDebug("Re-established connection after deploy");
             }
             
-            if (!await RebootWithRetry())
+            if (!await RebootWithRetry(waitForDebugger: true))
             {
                 LogError("Failed to reboot device after all attempts. Please manually reset the device and try again.");
                 return false;
