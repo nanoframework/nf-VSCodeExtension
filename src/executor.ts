@@ -227,7 +227,7 @@ export class Executor {
                 nativeWindows
                     ? ['-NoProfile', '-NonInteractive', '-Command',
                         `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = $null; try { ${command}; if ($null -eq $LASTEXITCODE) { exit 1 }; exit $LASTEXITCODE } catch { Write-Error $_ -ErrorAction Continue; exit 1 }`]
-                    : ['-lc', command],
+                    : ['-lc', useWsl ? convertWindowsPathsInCommand(command) : command],
                 undefined,
                 kind);
             return { ...result, status: result.success ? 'success' : 'failure' };

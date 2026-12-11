@@ -3820,15 +3820,7 @@ public class DebugBridgeSession : IDisposable
                     var rebootResult = await CompleteDeploymentReboot(
                         startAfterDeploy,
                         () => RebootWithRetry(waitForDebugger: true),
-                        () =>
-                        {
-                            if (!_engine.Connect(5000, true, true))
-                            {
-                                LogError("Could not reconnect to start the application after reboot.");
-                                return false;
-                            }
-                            return _engine.ResumeExecution();
-                        },
+                        () => ResumeDeployedApplication().Success,
                         LogAlways);
                     if (!rebootResult.Success)
                     {
@@ -3855,6 +3847,32 @@ public class DebugBridgeSession : IDisposable
         catch (Exception ex)
         {
             LogError($"Deploy error: {ex.Message}");
+            return new DeployResult(false, ex.Message);
+        }
+    }
+
+    public DeployResult ResumeDeployedApplication()
+    {
+        try
+        {
+            if (!_isConnected || _engine == null || !_engine.Connect(5000, true, true))
+            {
+                const string error = "Could not reconnect to start the deployed application.";
+                LogError(error);
+                return new DeployResult(false, error);
+            }
+            if (!_engine.ResumeExecution())
+            {
+                const string error = "Deployed application execution could not be resumed.";
+                LogError(error);
+                return new DeployResult(false, error);
+            }
+            LogAlways("Application execution resumed.");
+            return new DeployResult(true);
+        }
+        catch (Exception ex)
+        {
+            LogError($"Could not start the deployed application: {ex.Message}");
             return new DeployResult(false, ex.Message);
         }
     }

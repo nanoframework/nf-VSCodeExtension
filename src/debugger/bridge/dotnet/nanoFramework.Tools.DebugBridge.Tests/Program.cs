@@ -17,6 +17,7 @@ var tests = new (string Name, Action Run)[]
     ("preview v2 JSON symbols", PreviewV2JsonSymbols),
     ("standalone deploy reboot option", StandaloneDeployRebootOption),
     ("optional application startup after confirmed reboot", OptionalApplicationStartup),
+    ("deferred startup without a connection fails explicitly", DeferredStartupWithoutConnection),
     ("wait for debugger across reboot retries", WaitForDebuggerRetries),
     ("confirmed reboot retry and reset fallback", ConfirmedRebootRetryAndFallback),
     ("unconfirmed reboot never reports success", UnconfirmedReboot),
@@ -126,6 +127,15 @@ static void WaitForDebuggerRetries()
         "Every reboot attempt must preserve the wait-for-debugger request.");
     Assert(requests[3] == (RebootOptions.NormalReboot | RebootOptions.WaitForDebugger),
         "CPU reset fallback must also wait for the debugger.");
+}
+
+static void DeferredStartupWithoutConnection()
+{
+    using var session = new DebugBridgeSession();
+    var result = session.ResumeDeployedApplication();
+    Assert(!result.Success, "Deferred startup must not succeed without a device connection.");
+    Assert(result.Error?.Contains("reconnect", StringComparison.Ordinal) == true,
+        "Deferred startup failure must identify the connection problem.");
 }
 
 static void UnconfirmedReboot()

@@ -225,6 +225,11 @@ export class NanoBridge extends EventEmitter {
         return { success: response?.success || false, error: response?.error };
     }
 
+    public async resumeDeployment(): Promise<{ success: boolean; error?: string }> {
+        const response = await this.sendCommand('resumeDeployment', {});
+        return { success: response?.success || false, error: response?.error };
+    }
+
     /**
      * Check deployment images against native libraries installed on the device
      */

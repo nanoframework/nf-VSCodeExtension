@@ -68,6 +68,8 @@ Preview deployment checks reboot confirmation from the device. It retries CLR-on
 
 `nanoFramework.deployment.startAfterDeploy` defaults to `true`: standalone Preview deployment reconnects after the confirmed reboot and explicitly resumes application execution, reporting a failure if it cannot do so. Disable it to request a reboot into wait-for-debugger mode without resuming the application. This requires firmware support for the reboot flags; manually pressing RESET can start the application regardless of this setting. Debug launches retain control of startup and stop-on-entry; v1 deployment behavior is unchanged.
 
+If the project declares content files, Preview deployment keeps the new application waiting until those files have uploaded successfully, then resumes it only when `startAfterDeploy` is enabled. Content-upload failures or a superseding deployment prevent that startup step. Projects without content files still start directly after assembly deployment when enabled.
+
 ### Create solutions and projects
 
 To create a solution, you can select any folder on your workspace, right click and select the create solution option.
