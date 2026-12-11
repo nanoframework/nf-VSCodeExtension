@@ -23,8 +23,27 @@ class Program
     private static DebugBridgeSession? _session;
     private static bool _running = true;
 
-    static async Task Main(string[] args)
+    static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0)
+        {
+            if (args.Length == 3 && args[0] == "--resume"
+                && args[2] is ("none" or "information" or "debug"))
+            {
+                return await RunDeployment(null, args[1], args[2], true);
+            }
+            if (args.Length is not (4 or 5) || args[0] != "--deploy"
+                || args[3] is not ("none" or "information" or "debug")
+                || (args.Length == 5 && !bool.TryParse(args[4], out _)))
+            {
+                Console.Error.WriteLine("Usage: dotnet nanoFramework.Tools.DebugBridge.dll --deploy <assembliesPath> <device> <none|information|debug> [startAfterDeploy:true|false]");
+                Console.Error.WriteLine("   or: dotnet nanoFramework.Tools.DebugBridge.dll --resume <device> <none|information|debug>");
+                return 1;
+            }
+
+            return await RunDeployment(args[1], args[2], args[3], args.Length == 4 || bool.Parse(args[4]));
+        }
+
         // Set up console for JSON communication
         Console.InputEncoding = System.Text.Encoding.UTF8;
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -63,6 +82,63 @@ class Program
             _session.Dispose();
             _session = null;
         }
+        return 0;
+    }
+
+    private static async Task<int> RunDeployment(string? assembliesPath, string device, string verbosity, bool startAfterDeploy)
+    {
+        using var session = new DebugBridgeSession();
+        session.OnEvent += (_, evt) =>
+        {
+            if (evt.Body is OutputEventBody output)
+            {
+                var writer = output.Category == "stderr" ? Console.Error : Console.Out;
+                writer.Write(output.Output);
+            }
+        };
+        try
+        {
+            if (assembliesPath != null && !Directory.Exists(assembliesPath))
+            {
+                Console.Error.WriteLine($"Assembly directory '{assembliesPath}' does not exist.");
+                return 1;
+            }
+
+            session.SetVerbosity(verbosity);
+            Console.WriteLine($"Connecting to {device}...");
+            var connection = await session.Connect(device);
+            if (!connection.Success)
+            {
+                Console.Error.WriteLine($"Connection failed: {connection.Error}");
+                return 1;
+            }
+
+            if (assembliesPath == null)
+            {
+                var resumed = session.ResumeDeployedApplication();
+                if (!resumed.Success)
+                {
+                    Console.Error.WriteLine($"Application startup failed: {resumed.Error}");
+                }
+                return resumed.Success ? 0 : 1;
+            }
+
+            Console.WriteLine("Deploying managed application (reboot after deployment enabled)...");
+            var result = await session.Deploy(assembliesPath, rebootAfterDeploy: true, startAfterDeploy: startAfterDeploy);
+            if (!result.Success)
+            {
+                Console.Error.WriteLine($"Deployment failed: {result.Error}");
+                return 1;
+            }
+
+            Console.WriteLine("Successfully deployed Preview assemblies. Device reboot confirmed.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Deployment failed: {ex.Message}");
+            return 1;
+        }
     }
 
     private static async Task ProcessCommand(string json)
@@ -85,6 +161,15 @@ class Program
                     break;
                 case "connect":
                     response = await HandleConnect(request);
+                    break;
+                case "resumeDeployment":
+                    var resumed = _session?.ResumeDeployedApplication();
+                    response = new BridgeResponse
+                    {
+                        Id = request.Id,
+                        Success = resumed?.Success ?? false,
+                        Error = resumed?.Error ?? (_session == null ? "Session not initialized" : null)
+                    };
                     break;
                 case "disconnect":
                     response = await HandleDisconnect(request);
@@ -497,7 +582,7 @@ class Program
             return new BridgeResponse { Id = request.Id, Success = false, Error = "Invalid deploy arguments" };
         }
 
-        var result = await _session.Deploy(args.AssembliesPath);
+        var result = await _session.Deploy(args.AssembliesPath, args.RebootAfterDeploy, args.StartAfterDeploy);
         return new BridgeResponse { Id = request.Id, Success = result.Success, Error = result.Error };
     }
 

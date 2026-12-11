@@ -3732,7 +3732,7 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Deploy assemblies to the device
     /// </summary>
-    public async Task<DeployResult> Deploy(string assembliesPath)
+    public async Task<DeployResult> Deploy(string assembliesPath, bool rebootAfterDeploy = false, bool startAfterDeploy = false)
     {
         if (!_isConnected || _engine == null)
         {
@@ -3802,19 +3802,33 @@ public class DebugBridgeSession : IDisposable
             });
             
             // Deploy using nf-debugger Engine
-            // rebootAfterDeploy: false - we'll manually control execution
+            // Check reboot separately: DeploymentExecute ignores the result of its automatic reboot.
             // skipErase: false - erase before writing for clean deployment
             LogDebug("Starting deployment to device...");
             
             bool result = _engine.DeploymentExecute(
                 assemblies,
-                rebootAfterDeploy: false,  // Don't reboot - we want to start debugging
+                rebootAfterDeploy: false,
                 skipErase: false,
                 progress: progress,
                 log: log);
             
             if (result)
             {
+                if (rebootAfterDeploy)
+                {
+                    var rebootResult = await CompleteDeploymentReboot(
+                        startAfterDeploy,
+                        () => RebootWithRetry(waitForDebugger: true),
+                        () => ResumeDeployedApplication().Success,
+                        LogAlways);
+                    if (!rebootResult.Success)
+                    {
+                        LogError(rebootResult.Error!);
+                        return rebootResult;
+                    }
+                }
+
                 LogAlways("Deployment completed successfully");
                 
                 RaiseEvent("output", new OutputEventBody
@@ -3828,7 +3842,6 @@ public class DebugBridgeSession : IDisposable
                 LogError("Deployment failed. Erase the device and try again, or check the Debug Console for details.");
             }
             
-            await Task.CompletedTask;
             return new DeployResult(result, result ? null : "Deployment failed");
         }
         catch (Exception ex)
@@ -3836,6 +3849,146 @@ public class DebugBridgeSession : IDisposable
             LogError($"Deploy error: {ex.Message}");
             return new DeployResult(false, ex.Message);
         }
+    }
+
+    public DeployResult ResumeDeployedApplication()
+    {
+        try
+        {
+            if (!_isConnected || _engine == null || !_engine.Connect(5000, true, true))
+            {
+                const string error = "Could not reconnect to start the deployed application.";
+                LogError(error);
+                return new DeployResult(false, error);
+            }
+            if (!_engine.ResumeExecution())
+            {
+                const string error = "Deployed application execution could not be resumed.";
+                LogError(error);
+                return new DeployResult(false, error);
+            }
+            LogAlways("Application execution resumed.");
+            return new DeployResult(true);
+        }
+        catch (Exception ex)
+        {
+            LogError($"Could not start the deployed application: {ex.Message}");
+            return new DeployResult(false, ex.Message);
+        }
+    }
+
+    internal static async Task<DeployResult> CompleteDeploymentReboot(
+        bool startApplication,
+        Func<Task<bool>> reboot,
+        Func<bool> resumeExecution,
+        Action<string> log)
+    {
+        if (!await reboot())
+        {
+            return new DeployResult(false, "Assemblies were deployed, but the device reboot could not be confirmed. Check the connection or press the device RESET button manually.");
+        }
+        if (!startApplication)
+        {
+            log("Device reboot confirmed. Application startup disabled; wait-for-debugger requested.");
+            return new DeployResult(true);
+        }
+
+        log("Starting application after reboot...");
+        if (!resumeExecution())
+        {
+            return new DeployResult(false, "Assemblies were deployed and reboot confirmed, but application execution could not be resumed.");
+        }
+        log("Application execution resumed.");
+        return new DeployResult(true);
+    }
+
+    private Task<bool> RebootWithRetry(bool waitForDebugger = false)
+    {
+        var engine = _engine;
+        if (engine == null)
+        {
+            LogError("Cannot reboot: no device connection.");
+            return Task.FromResult(false);
+        }
+
+        return RebootWithRetry(
+            options => engine.RebootDevice(options),
+            () => engine.Connect(5000, true, true),
+            LogAlways,
+            () => Task.Delay(1000),
+            waitForDebugger);
+    }
+
+    internal static async Task<bool> RebootWithRetry(
+        Func<RebootOptions, bool> reboot,
+        Func<bool> reconnect,
+        Action<string> log,
+        Func<Task> waitBeforeRetry,
+        bool waitForDebugger = false)
+    {
+        bool TryReboot(RebootOptions options, string description)
+        {
+            log($"Rebooting device: {description}...");
+            try
+            {
+                if (reboot(waitForDebugger ? options | RebootOptions.WaitForDebugger : options))
+                {
+                    log($"Device reboot confirmed ({description}).");
+                    return true;
+                }
+                log($"Device reboot not confirmed ({description}): no confirmation ping received.");
+            }
+            catch (Exception ex)
+            {
+                log($"Device reboot failed ({description}): {ex.Message}");
+            }
+            return false;
+        }
+
+        bool TryReconnect()
+        {
+            log("Reconnecting before retrying device reboot...");
+            try
+            {
+                if (reconnect())
+                {
+                    return true;
+                }
+                log("Could not reconnect to the device.");
+            }
+            catch (Exception ex)
+            {
+                log($"Could not reconnect to the device: {ex.Message}");
+            }
+            return false;
+        }
+
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            if (TryReboot(RebootOptions.ClrOnly, $"CLR-only restart, attempt {attempt}/3"))
+            {
+                return true;
+            }
+            if (attempt < 3)
+            {
+                await waitBeforeRetry();
+                TryReconnect();
+            }
+        }
+
+        log("CLR-only restart was not confirmed. Trying a full CPU reset (NormalReboot).");
+        if (TryReboot(RebootOptions.NormalReboot, "full CPU reset"))
+        {
+            return true;
+        }
+
+        if (TryReconnect() && TryReboot(RebootOptions.ClrOnly, "CLR-only restart after reconnect"))
+        {
+            return true;
+        }
+
+        log("Device reboot could not be confirmed after all attempts. Please press the device RESET button.");
+        return false;
     }
 
     /// <summary>
@@ -3907,71 +4060,7 @@ public class DebugBridgeSession : IDisposable
                 LogDebug("Re-established connection after deploy");
             }
             
-            // After deployment, we need to reboot the CLR to start fresh execution
-            LogAlways("Rebooting CLR to start execution...");
-            
-            // Use RebootDevice with ClrOnly option to restart just the CLR
-            // This is faster than a full reboot and starts the deployed application
-            bool rebooted = false;
-            
-            // Retry reboot up to 3 times - USB/serial can be flaky
-            for (int rebootAttempt = 1; rebootAttempt <= 3 && !rebooted; rebootAttempt++)
-            {
-                try
-                {
-                    rebooted = _engine.RebootDevice(RebootOptions.ClrOnly);
-                    LogDebug($"RebootDevice attempt {rebootAttempt} returned: {rebooted}");
-                }
-                catch (Exception ex)
-                {
-                    LogDebug($"RebootDevice attempt {rebootAttempt} threw: {ex.Message}");
-                    // Connection may have died — try to re-establish before next attempt
-                    try { _engine.Connect(3000, true, true); }
-                    catch { /* best effort */ }
-                }
-
-                if (!rebooted && rebootAttempt < 3)
-                {
-                    await Task.Delay(1000);
-                }
-            }
-            
-            if (!rebooted)
-            {
-                // Fallback: try a full soft reboot
-                LogAlways("CLR-only reboot failed, trying NormalReboot...");
-                try
-                {
-                    rebooted = _engine.RebootDevice(RebootOptions.NormalReboot);
-                    LogDebug($"NormalReboot returned: {rebooted}");
-                }
-                catch (Exception ex)
-                {
-                    LogDebug($"NormalReboot threw: {ex.Message}");
-                }
-            }
-
-            if (!rebooted)
-            {
-                // Last resort: try to reconnect from scratch and issue reboot
-                LogAlways("All reboot attempts failed, trying reconnect then reboot...");
-                try
-                {
-                    bool freshConnect = _engine.Connect(5000, true, true);
-                    LogDebug($"Fresh Connect returned: {freshConnect}");
-                    if (freshConnect)
-                    {
-                        rebooted = _engine.RebootDevice(RebootOptions.ClrOnly);
-                        LogDebug($"Post-reconnect RebootDevice returned: {rebooted}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    LogDebug($"Reconnect+reboot threw: {ex.Message}");
-                }
-            }
-
-            if (!rebooted)
+            if (!await RebootWithRetry(waitForDebugger: true))
             {
                 LogError("Failed to reboot device after all attempts. Please manually reset the device and try again.");
                 return false;

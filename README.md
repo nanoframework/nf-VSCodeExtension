@@ -60,7 +60,15 @@ Deploy builds the selected project automatically; running Build first is not req
 
 You'll get as well the status of the deployment happening in the Terminal.
 
-Preview (v2) builds and deployments stream to a single **nanoFramework Build & Deploy** terminal, with build output followed by essential deployment progress and errors. Internal bridge diagnostics are hidden by default; set `nanoFramework.deployment.verbosity` to `"information"` or `"debug"` for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, deployment messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
+Preview (v2) builds and deployments reuse the standard interactive **dotnet** terminal, with build output followed by essential deployment progress and errors. The shell prompt remains available after deployment, and later deployments reuse the terminal. Separate terminals are used when build and deployment run in different native/WSL contexts. Standalone Deploy reboots the device to start the application; debug launches retain control of when execution starts. Internal bridge diagnostics are hidden by default; set `nanoFramework.deployment.verbosity` to `"information"` or `"debug"` for troubleshooting. When `nanoFramework.showTerminalOutput` is disabled, or terminal shell integration is unavailable, deployment messages appear in the **nanoFramework Build** Output channel instead. V1 deployments continue to show `nanoff` output.
+
+The extension's command terminals use PowerShell on native Windows and Bash on macOS/Linux, independently of your default terminal profile. WSL commands retain their separate WSL terminals. Starting a newer deployment prevents a superseded deployment from dispatching its pending content-file command.
+
+Preview deployment checks reboot confirmation from the device. It retries CLR-only restart up to three times, reconnecting between retries, then tries a full CPU reset (`NormalReboot`) and one final CLR restart after reconnecting. Each attempt reports whether confirmation was received. If all attempts remain unconfirmed, deployment reports that the assemblies were written but reboot could not be confirmed, and asks you to press RESET manually. A full CPU reset is requested through the firmware protocol; the extension does not toggle board-specific USB DTR/RTS reset lines. Reboot confirmation does not verify that application startup completed successfully.
+
+`nanoFramework.deployment.startAfterDeploy` defaults to `true`: standalone Preview deployment reconnects after the confirmed reboot and explicitly resumes application execution, reporting a failure if it cannot do so. Disable it to request a reboot into wait-for-debugger mode without resuming the application. This requires firmware support for the reboot flags; manually pressing RESET can start the application regardless of this setting. Debug launches retain control of startup and stop-on-entry; v1 deployment behavior is unchanged.
+
+If the project declares content files, Preview deployment keeps the new application waiting until those files have uploaded successfully, then resumes it only when `startAfterDeploy` is enabled. Content-upload failures or a superseding deployment prevent that startup step. Projects without content files still start directly after assembly deployment when enabled.
 
 ### Create solutions and projects
 
@@ -83,6 +91,8 @@ Then select the type of project you want to add.
 ![type of project](docs/create-solution-step4.png)
 
 Finally, choose whether this is a normal stable project or a Preview (v2) project. Stable and Preview projects are created from separate Visual Studio extension templates. The build preparation script downloads pinned stable and Preview VSIX artifacts, verifies their SHA-256 hashes, and extracts each artifact's templates and project-system SDK into a separate family resource directory.
+
+The Preview VSIX is pinned to 2022.14.4.1 rather than the gallery's moving latest version. Updating this pin requires updating its download URL, SHA-256 hash, and template package expectations together.
 
 The selected template is authoritative for the complete project family, including CoreLibrary, TestFramework, package references, runsettings, and build tooling. Preview projects must be used with preview v2 device firmware and compatible Preview libraries. Stable and Preview libraries cannot be mixed in the same project or solution build.
 
