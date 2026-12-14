@@ -359,6 +359,11 @@
           "default": "None",
           "description": "Logging level for test execution: None (no extra output), Normal (important events), Verbose (full diagnostics)."
         },
+        "nanoFramework.deployment.startAfterDeploy": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the application after a standalone Preview (v2) deployment reboots the device. When disabled, request that the device wait for a debugger. Does not affect debug launches or v1 deployments."
+        },
         "nanoFramework.deployment.verbosity": {
           "type": "string",
           "enum": ["none", "information", "debug"],

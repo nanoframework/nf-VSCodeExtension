@@ -10,8 +10,10 @@ export function fromWslPathArgument(value: string): string {
 
 export function convertWindowsPathsInCommand(command: string): string {
     return command
-        .replace(/(["'])([A-Za-z]):[\\/]([^"']*)\1/g, (_match, quote: string, drive: string, rest: string) =>
-            `${quote}/mnt/${drive.toLowerCase()}/${rest.replace(/\\/g, '/')}${quote}`)
+        .replace(/"([A-Za-z]):[\\/]([^"]*)"/g, (_match, drive: string, rest: string) =>
+            `"/mnt/${drive.toLowerCase()}/${rest.replace(/\\/g, '/')}"`)
+        .replace(/'([A-Za-z]):[\\/]([^']*)'/g, (_match, drive: string, rest: string) =>
+            `'/mnt/${drive.toLowerCase()}/${rest.replace(/\\/g, '/')}'`)
         .replace(/(^|[\s=])([A-Za-z]):[\\/]([^\s;&|]*)/g, (_match, prefix: string, drive: string, rest: string) =>
             `${prefix}/mnt/${drive.toLowerCase()}/${rest.replace(/\\/g, '/')}`);
 }
