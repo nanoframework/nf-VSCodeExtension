@@ -500,7 +500,7 @@ suite('Extension Test Suite', () => {
 		Reflect.set(vscode.window, 'createTerminal', () => proxy);
 		Executor.shouldUseWsl = () => true;
 		Executor.spawnProcess = (command, args, options, kind) => {
-			const invocation = Reflect.get(Executor, 'getInvocation').call(Executor, command, args, process.cwd(), kind);
+			const invocation = Reflect.get(Executor, 'getInvocation').call(Executor, command, args, '/', kind);
 			assert.strictEqual(invocation.command, 'wsl.exe');
 			assert.deepStrictEqual(invocation.args.slice(0, 3), ['--', 'bash', '-lc']);
 			Executor.shouldUseWsl = () => false;
@@ -781,8 +781,21 @@ suite('Extension Test Suite', () => {
 		let connected = false;
 		let current = true;
 		let failure = '';
-		NanoBridge.prototype.initialize = async () => true;
-		NanoBridge.prototype.connect = async () => { connected = true; return true; };
+		NanoBridge.prototype.initialize = async () => {
+			await Promise.resolve();
+			if (events.includes('content') && failure === 'cancel-initialize') {
+				current = false;
+			}
+			return true;
+		};
+		NanoBridge.prototype.connect = async () => {
+			await Promise.resolve();
+			connected = true;
+			if (events.includes('content') && failure === 'cancel-connect') {
+				current = false;
+			}
+			return true;
+		};
 		NanoBridge.prototype.terminate = async () => { connected = false; };
 		const deploy = (start: boolean | undefined) => {
 			events.push(start ? 'deploy:started' : 'deploy:waiting');
@@ -817,9 +830,14 @@ suite('Extension Test Suite', () => {
 					{ content: false, start: true, failure: '', events: ['deploy:started'] },
 					{ content: false, start: false, failure: '', events: ['deploy:waiting'] },
 					{ content: true, start: true, failure: 'assemblies', events: ['deploy:waiting'] },
+					{ content: true, start: true, failure: 'manifest', events: ['deploy:waiting'] },
 					{ content: true, start: true, failure: 'content', events: ['deploy:waiting', 'content'] },
 					{ content: true, start: true, failure: 'resume', events: ['deploy:waiting', 'content', 'resume'] },
-					{ content: true, start: true, failure: 'cancel', events: ['deploy:waiting', 'content'] }
+					{ content: true, start: true, failure: 'cancel', events: ['deploy:waiting', 'content'] },
+					...visible ? [] : [
+						{ content: true, start: true, failure: 'cancel-initialize', events: ['deploy:waiting', 'content'] },
+						{ content: true, start: true, failure: 'cancel-connect', events: ['deploy:waiting', 'content'] }
+					]
 				]) {
 					await settings.update('deployment.startAfterDeploy', scenario.start, vscode.ConfigurationTarget.Global);
 					fs.writeFileSync(project, scenario.content
@@ -828,10 +846,21 @@ suite('Extension Test Suite', () => {
 					events.length = 0;
 					current = true;
 					failure = scenario.failure;
+					const manifestPath = path.join(directory, 'filedeployment.json');
+					fs.rmSync(manifestPath, { recursive: true, force: true });
+					if (failure === 'manifest') {
+						fs.mkdirSync(manifestPath);
+					}
 					const error = await deployPreviewProject(path.join(projectDir, 'bin', 'Debug'), 'COM3',
 						path.join(directory, 'App.sln'), 'Debug', projectDir, visible, { appendLine: () => {} }, () => current);
 					assert.deepStrictEqual(events, scenario.events, `visible=${visible}, failure=${failure}`);
 					assert.strictEqual(error === null, failure === '', error || '');
+					assert.strictEqual(connected, false, 'Release the bridge after deployment or cancellation.');
+					if (failure === 'manifest') {
+						assert.match(error || '', /Error writing file deployment JSON/);
+					} else if (failure.startsWith('cancel')) {
+						assert.strictEqual(error, 'Deploy cancelled - a newer deploy was started.');
+					}
 				}
 			}
 		} finally {

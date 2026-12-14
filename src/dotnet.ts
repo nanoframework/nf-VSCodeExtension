@@ -208,7 +208,9 @@ export async function deployPreviewProject(
     output.appendLine('Content deployment succeeded. Starting application...');
     return visible
         ? runPreviewTerminalCommand(getPreviewBridgeCommand(['--resume', serialPath]), 'deployment')
-        : runPreviewBridgeOperation(serialPath, output, verbosity, bridge => bridge.resumeDeployment());
+        : runPreviewBridgeOperation(serialPath, output, verbosity, async bridge => isCurrentDeployment()
+            ? bridge.resumeDeployment()
+            : { success: false, error: 'Deploy cancelled - a newer deploy was started.' });
 }
 
 async function getNanoffMajorVersion(): Promise<number | null> {
@@ -264,7 +266,12 @@ export async function deployContentFiles(
     output?: DeploymentOutput,
     isCurrentDeployment?: () => boolean
 ): Promise<string | null> {
-    const fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir);
+    let fileDeploymentJsonPath: string | null;
+    try {
+        fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir);
+    } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+    }
     if (!fileDeploymentJsonPath) {
         return null;
     }
@@ -580,8 +587,7 @@ function createFileDeploymentJson(solutionPath: string, configuration: string, d
         console.log(`Created file deployment JSON: ${jsonPath}`);
         return jsonPath;
     } catch (error) {
-        console.error(`Error writing file deployment JSON: ${error}`);
-        return null;
+        throw new Error(`Error writing file deployment JSON: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
 }
 
@@ -1243,7 +1249,13 @@ export class Dotnet {
                 return;
             }
             // Check for content files to deploy
-            const fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir);
+            let fileDeploymentJsonPath: string | null;
+            try {
+                fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir);
+            } catch (error) {
+                vscode.window.showErrorMessage(`Deploy failed: ${error instanceof Error ? error.message : String(error)}`);
+                return;
+            }
             if (fileDeploymentJsonPath) {
                 vscode.window.showInformationMessage(`File deployment enabled: deploying content files to device storage.`);
             }
