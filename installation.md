@@ -168,7 +168,9 @@ Native bindings for `serialport` are automatically downloaded during `npm instal
 The extension depends on .NET **nanoFramework** msbuild components provided by the [VS extension](https://github.com/nanoframework/vs-extension).
 Both SDK families use versioned VSIX downloads and SHA-256 checksums pinned in
 the `$vsExtensions` array in [build.ps1](scripts/build.ps1). The v2 preview
-download does not use the Gallery's mutable latest-version metadata.
+download does not use the Gallery's mutable latest-version metadata. However,
+the Gallery can replace the download even at a versioned URL; checksum and
+manifest validation deliberately fail if that happens.
 To update either family, update its `Version`, `Url`, and `Sha256` together.
 The v2 VSIX manifest must also match its configured `GalleryId` and version.
 Make sure to commit these update changes in an individual commit to the upstream repository.
