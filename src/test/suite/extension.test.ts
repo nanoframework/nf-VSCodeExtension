@@ -526,6 +526,106 @@ suite('Extension Test Suite', () => {
 		}
 	});
 
+	test('Cancels superseded terminal commands after shell integration waits and before fallback dispatch', async () => {
+		const originalCreateTerminal = vscode.window.createTerminal;
+		const originalChange = vscode.window.onDidChangeTerminalShellIntegration;
+		const originalRunSpawn = Executor.runSpawn;
+		const terminal = originalCreateTerminal('nanoFramework dispatch cancellation test');
+		const changed = new vscode.EventEmitter<vscode.TerminalShellIntegrationChangeEvent>();
+		let current = true;
+		let executions = 0;
+		let fallback = false;
+		const integration: vscode.TerminalShellIntegration = {
+			cwd: undefined,
+			executeCommand: () => {
+				executions++;
+				current = false;
+				throw new Error('Shell integration unavailable');
+			}
+		};
+		const proxy = new Proxy(terminal, {
+			get: (target, property) => property === 'shellIntegration'
+				? (fallback ? integration : undefined)
+				: Reflect.get(target, property)
+		});
+		Reflect.set(vscode.window, 'createTerminal', () => proxy);
+		Reflect.set(vscode.window, 'onDidChangeTerminalShellIntegration', changed.event);
+		Executor.runSpawn = async () => { throw new Error('Superseded command must not spawn.'); };
+		try {
+			for (fallback of [false, true]) {
+				current = true;
+				const command = Executor.runInTerminalAndWait('nanoff deploy', 'nf-dispatch-cancel-test', 'deployment', () => current);
+				if (!fallback) {
+					current = false;
+					changed.fire({ terminal: proxy, shellIntegration: integration });
+				}
+				const result = await command;
+				assert.strictEqual(result.success, false);
+				assert.strictEqual(result.stderr, 'Deploy cancelled - a newer deploy was started.');
+			}
+			assert.strictEqual(executions, 1, 'Only the current command may attempt shell execution.');
+		} finally {
+			vscode.window.createTerminal = originalCreateTerminal;
+			Reflect.set(vscode.window, 'onDidChangeTerminalShellIntegration', originalChange);
+			Executor.runSpawn = originalRunSpawn;
+			Executor.onDidCloseTerminal(proxy);
+			changed.dispose();
+			terminal.dispose();
+		}
+	});
+
+	test('Preserves literal content manifest arguments in Bash and hidden execution', async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nf-Lab$Data-O'Brien-"));
+		const project = createFamilyProject(directory, 'App', '2.0.0-preview.125');
+		const projectDir = path.dirname(project);
+		fs.writeFileSync(project, '<Project><Content Include="data.txt"><CopyToOutputDirectory>Always</CopyToOutputDirectory></Content></Project>');
+		fs.writeFileSync(path.join(projectDir, 'data.txt'), 'content');
+		const originalPlatform = os.platform;
+		const originalShouldUseWsl = Executor.shouldUseWsl;
+		const originalRunSpawn = Executor.runSpawn;
+		const originalTerminal = Executor.runInTerminalAndWait;
+		let expectedPath = '';
+		os.platform = () => 'darwin';
+		Executor.shouldUseWsl = () => false;
+		Executor.runInTerminalAndWait = async command => {
+			const shouldUseWsl = Executor.shouldUseWsl;
+			Executor.shouldUseWsl = () => false;
+			try {
+				const result = await originalRunSpawn.call(Executor, 'bash', ['-lc', command.replace(/^nanoff /, "printf '%s\\n' ")]);
+				assert.strictEqual(result.stdout?.trim().split('\n').pop(), expectedPath);
+				return { ...result, status: result.success ? 'success' : 'failure' };
+			} finally {
+				Executor.shouldUseWsl = shouldUseWsl;
+			}
+		};
+		try {
+			for (const version of [2, 3]) {
+				for (const wsl of [false, true]) {
+					Executor.shouldUseWsl = () => wsl;
+					expectedPath = wsl ? toWslPathArgument(path.join(directory, 'filedeployment.json')) : path.join(directory, 'filedeployment.json');
+					const error = await deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, true, undefined, undefined, {
+						detectNanoffVersion: async () => version
+					});
+					assert.strictEqual(error, null);
+				}
+				Executor.runSpawn = async (command, args) => {
+					assert.strictEqual(command, 'nanoff');
+					assert.strictEqual(args[args.length - 1], path.join(directory, 'filedeployment.json'));
+					return { success: true };
+				};
+				assert.strictEqual(await deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, false, undefined, undefined, {
+					detectNanoffVersion: async () => version
+				}), null);
+			}
+		} finally {
+			os.platform = originalPlatform;
+			Executor.shouldUseWsl = originalShouldUseWsl;
+			Executor.runSpawn = originalRunSpawn;
+			Executor.runInTerminalAndWait = originalTerminal;
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	test('Uses compatible shells with shell integration and reuses terminals created by either execution path', async () => {
 		const originalCreateTerminal = vscode.window.createTerminal;
 		const originalEndExecution = vscode.window.onDidEndTerminalShellExecution;
@@ -614,16 +714,13 @@ suite('Extension Test Suite', () => {
 		const projectDir = path.dirname(project);
 		fs.writeFileSync(project, '<Project><Content Include="data.txt"><CopyToOutputDirectory>Always</CopyToOutputDirectory></Content></Project>');
 		fs.writeFileSync(path.join(projectDir, 'data.txt'), 'content');
-		const originalRunHidden = Executor.runHidden;
+		const originalRunSpawn = Executor.runSpawn;
 		const originalRunInTerminalAndWait = Executor.runInTerminalAndWait;
 		const hiddenCommands: string[] = [];
 		const visibleCommands: string[] = [];
-		let releaseDetection!: () => void;
-		const detection = new Promise<void>(resolve => { releaseDetection = resolve; });
-		Executor.runHidden = async command => {
+		Executor.runSpawn = async command => {
 			hiddenCommands.push(command);
-			await detection;
-			return { success: true, stdout: 'nanoff 3.0.0', exitCode: 0 };
+			return { success: true, exitCode: 0 };
 		};
 		Executor.runInTerminalAndWait = async command => {
 			visibleCommands.push(command);
@@ -632,18 +729,26 @@ suite('Extension Test Suite', () => {
 		try {
 			for (const visible of [true, false]) {
 				let isCurrent = true;
-				const deployment = deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, visible, undefined, () => isCurrent);
+				let releaseDetection!: (version: number) => void;
+				let detectionStarted!: () => void;
+				const started = new Promise<void>(resolve => { detectionStarted = resolve; });
+				const detection = new Promise<number>(resolve => { releaseDetection = resolve; });
+				const deployment = deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, visible, undefined, () => isCurrent, {
+					detectNanoffVersion: () => { detectionStarted(); return detection; }
+				});
+				await started;
 				isCurrent = false;
-				releaseDetection();
+				releaseDetection(3);
 				assert.match(await deployment || '', /cancelled.*newer deploy/);
 			}
-			assert.deepStrictEqual(hiddenCommands, ['nanoff --version']);
+			assert.deepStrictEqual(hiddenCommands, []);
 			assert.deepStrictEqual(visibleCommands, []);
-			assert.strictEqual(await deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, true, undefined, () => true), null);
+			assert.strictEqual(await deployContentFiles(path.join(directory, 'App.sln'), 'Debug', 'COM3', projectDir, true, undefined, () => true, {
+				detectNanoffVersion: async () => 3
+			}), null);
 			assert.strictEqual(visibleCommands.length, 1);
 		} finally {
-			releaseDetection();
-			Executor.runHidden = originalRunHidden;
+			Executor.runSpawn = originalRunSpawn;
 			Executor.runInTerminalAndWait = originalRunInTerminalAndWait;
 			fs.rmSync(directory, { recursive: true, force: true });
 		}
@@ -776,6 +881,7 @@ suite('Extension Test Suite', () => {
 		const originalResume = NanoBridge.prototype.resumeDeployment;
 		const originalTerminate = NanoBridge.prototype.terminate;
 		const originalRunHidden = Executor.runHidden;
+		const originalRunSpawn = Executor.runSpawn;
 		const originalTerminal = Executor.runInTerminalAndWait;
 		const events: string[] = [];
 		let connected = false;
@@ -783,7 +889,7 @@ suite('Extension Test Suite', () => {
 		let failure = '';
 		NanoBridge.prototype.initialize = async () => {
 			await Promise.resolve();
-			if (events.includes('content') && failure === 'cancel-initialize') {
+			if (failure === 'cancel-assembly-initialize' || (events.includes('content') && failure === 'cancel-initialize')) {
 				current = false;
 			}
 			return true;
@@ -791,7 +897,7 @@ suite('Extension Test Suite', () => {
 		NanoBridge.prototype.connect = async () => {
 			await Promise.resolve();
 			connected = true;
-			if (events.includes('content') && failure === 'cancel-connect') {
+			if (failure === 'cancel-assembly-connect' || (events.includes('content') && failure === 'cancel-connect')) {
 				current = false;
 			}
 			return true;
@@ -799,6 +905,9 @@ suite('Extension Test Suite', () => {
 		NanoBridge.prototype.terminate = async () => { connected = false; };
 		const deploy = (start: boolean | undefined) => {
 			events.push(start ? 'deploy:started' : 'deploy:waiting');
+			if (failure === 'missing-content') {
+				fs.unlinkSync(path.join(projectDir, 'config.json'));
+			}
 			return { success: failure !== 'assemblies', error: failure === 'assemblies' ? 'Assembly upload failed' : undefined };
 		};
 		const resume = () => {
@@ -813,10 +922,16 @@ suite('Extension Test Suite', () => {
 		};
 		NanoBridge.prototype.deployWithResult = async (_path, _reboot, start) => deploy(start);
 		NanoBridge.prototype.resumeDeployment = async () => resume();
-		Executor.runHidden = async command => command === 'nanoff --version'
-			? { success: true, stdout: 'nanoff 3.0.0' }
-			: content();
-		Executor.runInTerminalAndWait = async command => {
+		Executor.runHidden = async () => ({ success: true, stdout: 'nanoff 3.0.0' });
+		Executor.runSpawn = async () => content();
+		Executor.runInTerminalAndWait = async (command, _terminal, _kind, isCurrent) => {
+			if ((command.includes("'--deploy'") && failure === 'cancel-assembly-terminal')
+				|| (command.includes("'--resume'") && failure === 'cancel-resume-terminal')
+				|| (command.startsWith('nanoff') && failure === 'cancel-content-terminal')) {
+				current = false;
+				assert.strictEqual(isCurrent?.(), false);
+				return { success: false, status: 'failure', stderr: 'Deploy cancelled - a newer deploy was started.' };
+			}
 			const result = command.includes("'--deploy'")
 				? deploy(command.endsWith("'true'"))
 				: command.includes("'--resume'") ? resume() : content();
@@ -831,10 +946,17 @@ suite('Extension Test Suite', () => {
 					{ content: false, start: false, failure: '', events: ['deploy:waiting'] },
 					{ content: true, start: true, failure: 'assemblies', events: ['deploy:waiting'] },
 					{ content: true, start: true, failure: 'manifest', events: ['deploy:waiting'] },
+					{ content: true, start: true, failure: 'missing-content', events: ['deploy:waiting'] },
 					{ content: true, start: true, failure: 'content', events: ['deploy:waiting', 'content'] },
 					{ content: true, start: true, failure: 'resume', events: ['deploy:waiting', 'content', 'resume'] },
 					{ content: true, start: true, failure: 'cancel', events: ['deploy:waiting', 'content'] },
-					...visible ? [] : [
+					...visible ? [
+						{ content: true, start: true, failure: 'cancel-assembly-terminal', events: [] },
+						{ content: true, start: true, failure: 'cancel-resume-terminal', events: ['deploy:waiting', 'content'] },
+						{ content: true, start: true, failure: 'cancel-content-terminal', events: ['deploy:waiting'] }
+					] : [
+						{ content: true, start: true, failure: 'cancel-assembly-initialize', events: [] },
+						{ content: true, start: true, failure: 'cancel-assembly-connect', events: [] },
 						{ content: true, start: true, failure: 'cancel-initialize', events: ['deploy:waiting', 'content'] },
 						{ content: true, start: true, failure: 'cancel-connect', events: ['deploy:waiting', 'content'] }
 					]
@@ -846,6 +968,7 @@ suite('Extension Test Suite', () => {
 					events.length = 0;
 					current = true;
 					failure = scenario.failure;
+					fs.writeFileSync(path.join(projectDir, 'config.json'), '{}');
 					const manifestPath = path.join(directory, 'filedeployment.json');
 					fs.rmSync(manifestPath, { recursive: true, force: true });
 					if (failure === 'manifest') {
@@ -858,6 +981,8 @@ suite('Extension Test Suite', () => {
 					assert.strictEqual(connected, false, 'Release the bridge after deployment or cancellation.');
 					if (failure === 'manifest') {
 						assert.match(error || '', /Error writing file deployment JSON/);
+					} else if (failure === 'missing-content') {
+						assert.match(error || '', /Content file no longer available/);
 					} else if (failure.startsWith('cancel')) {
 						assert.strictEqual(error, 'Deploy cancelled - a newer deploy was started.');
 					}
@@ -871,6 +996,7 @@ suite('Extension Test Suite', () => {
 			NanoBridge.prototype.resumeDeployment = originalResume;
 			NanoBridge.prototype.terminate = originalTerminate;
 			Executor.runHidden = originalRunHidden;
+			Executor.runSpawn = originalRunSpawn;
 			Executor.runInTerminalAndWait = originalTerminal;
 			fs.rmSync(directory, { recursive: true, force: true });
 		}

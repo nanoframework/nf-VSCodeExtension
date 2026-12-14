@@ -87,6 +87,12 @@ class Program
 
     private static async Task<int> RunDeployment(string? assembliesPath, string device, string verbosity, bool startAfterDeploy)
     {
+        if (string.IsNullOrWhiteSpace(device))
+        {
+            Console.Error.WriteLine("A non-empty device identifier is required for deployment or resume.");
+            return 1;
+        }
+
         using var session = new DebugBridgeSession();
         session.OnEvent += (_, evt) =>
         {

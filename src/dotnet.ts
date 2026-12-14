@@ -82,8 +82,8 @@ function showCapturedTerminalOutput(result: ExecutionResult, output?: Deployment
     }
 }
 
-async function runPreviewTerminalCommand(command: string, kind: 'build' | 'deployment'): Promise<string | null> {
-    const result = await Executor.runInTerminalAndWait(command, 'dotnet', kind);
+async function runPreviewTerminalCommand(command: string, kind: 'build' | 'deployment', isCurrent?: () => boolean): Promise<string | null> {
+    const result = await Executor.runInTerminalAndWait(command, 'dotnet', kind, isCurrent);
     // Shell integration may be unavailable, in which case Executor captures the output.
     showCapturedTerminalOutput(result);
     return result.success ? null : result.stderr || `Preview ${kind} failed: ${result.status} (exit code ${result.exitCode ?? 'unknown'}).`;
@@ -92,12 +92,7 @@ async function runPreviewTerminalCommand(command: string, kind: 'build' | 'deplo
 function getPreviewBridgeCommand(args: string[]): string {
     const bridge = new NanoBridge('deployment', 2);
     const verbosity = vscode.workspace.getConfiguration('nanoFramework').get<string>('deployment.verbosity', 'none');
-    const nativeWindows = os.platform() === 'win32' && !Executor.shouldUseWsl('deployment');
-    const quote = (value: string) => nativeWindows
-        ? `'${value.replace(/'/g, "''")}'`
-        : `'${value.replace(/'/g, `'"'"'`)}'`;
-    return `dotnet ${[bridge.getBridgePath(), ...args, verbosity]
-        .map(value => quote(Executor.shouldUseWsl('deployment') ? toWslPathArgument(value) : value)).join(' ')}`;
+    return Executor.getShellCommand('dotnet', [bridge.getBridgePath(), ...args, verbosity], 'deployment');
 }
 
 function getPreviewDeployCommand(assembliesPath: string, serialPath: string, startAfterDeploy: boolean): string {
@@ -110,10 +105,14 @@ export async function deployPreviewAssemblies(
     serialPath: string,
     output: DeploymentOutput,
     verbosity = vscode.workspace.getConfiguration('nanoFramework').get<string>('deployment.verbosity', 'none'),
-    startAfterDeploy = vscode.workspace.getConfiguration('nanoFramework').get<boolean>('deployment.startAfterDeploy', true)
+    startAfterDeploy = vscode.workspace.getConfiguration('nanoFramework').get<boolean>('deployment.startAfterDeploy', true),
+    isCurrentDeployment?: () => boolean
 ): Promise<string | null> {
     output.appendLine(`Deploying Preview assemblies from ${assembliesPath} to ${serialPath}`);
     return runPreviewBridgeOperation(serialPath, output, verbosity, async bridge => {
+        if (isCurrentDeployment && !isCurrentDeployment()) {
+            return { success: false, error: 'Deploy cancelled - a newer deploy was started.' };
+        }
         output.appendLine('Deploying managed application...');
         const result = await bridge.deployWithResult(assembliesPath, true, startAfterDeploy);
         if (result.success) {
@@ -179,10 +178,11 @@ export async function deployPreviewProject(
     const config = vscode.workspace.getConfiguration('nanoFramework');
     const startAfterDeploy = config.get<boolean>('deployment.startAfterDeploy', true);
     const verbosity = config.get<string>('deployment.verbosity', 'none');
-    const hasContent = findContentFilesForDeployment(fileUri, configuration, deployProjectDir).length > 0;
+    const contentFiles = findContentFilesForDeployment(fileUri, configuration, deployProjectDir);
+    const hasContent = contentFiles.length > 0;
     const error = visible
-        ? await runPreviewTerminalCommand(getPreviewDeployCommand(assembliesPath, serialPath, startAfterDeploy && !hasContent), 'deployment')
-        : await deployPreviewAssemblies(assembliesPath, serialPath, output, verbosity, startAfterDeploy && !hasContent);
+        ? await runPreviewTerminalCommand(getPreviewDeployCommand(assembliesPath, serialPath, startAfterDeploy && !hasContent), 'deployment', isCurrentDeployment)
+        : await deployPreviewAssemblies(assembliesPath, serialPath, output, verbosity, startAfterDeploy && !hasContent, isCurrentDeployment);
     if (error) {
         return error;
     }
@@ -194,7 +194,7 @@ export async function deployPreviewProject(
     }
 
     const contentError = await deployContentFiles(fileUri, configuration, serialPath, deployProjectDir, visible,
-        visible ? undefined : output, isCurrentDeployment);
+        visible ? undefined : output, isCurrentDeployment, { contentFiles });
     if (contentError) {
         return contentError;
     }
@@ -207,7 +207,7 @@ export async function deployPreviewProject(
 
     output.appendLine('Content deployment succeeded. Starting application...');
     return visible
-        ? runPreviewTerminalCommand(getPreviewBridgeCommand(['--resume', serialPath]), 'deployment')
+        ? runPreviewTerminalCommand(getPreviewBridgeCommand(['--resume', serialPath]), 'deployment', isCurrentDeployment)
         : runPreviewBridgeOperation(serialPath, output, verbosity, async bridge => isCurrentDeployment()
             ? bridge.resumeDeployment()
             : { success: false, error: 'Deploy cancelled - a newer deploy was started.' });
@@ -264,11 +264,12 @@ export async function deployContentFiles(
     deployProjectDir: string | undefined,
     visible: boolean,
     output?: DeploymentOutput,
-    isCurrentDeployment?: () => boolean
+    isCurrentDeployment?: () => boolean,
+    options?: { contentFiles?: FileDeploymentEntry[]; detectNanoffVersion?: () => Promise<number | null> }
 ): Promise<string | null> {
     let fileDeploymentJsonPath: string | null;
     try {
-        fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir);
+        fileDeploymentJsonPath = createFileDeploymentJson(fileUri, configuration, deployProjectDir, options?.contentFiles);
     } catch (error) {
         return error instanceof Error ? error.message : String(error);
     }
@@ -276,7 +277,7 @@ export async function deployContentFiles(
         return null;
     }
 
-    const nanoffMajorVersion = await getNanoffMajorVersion();
+    const nanoffMajorVersion = await (options?.detectNanoffVersion ?? getNanoffMajorVersion)();
     if (isCurrentDeployment && !isCurrentDeployment()) {
         return 'Deploy cancelled - a newer deploy was started.';
     }
@@ -284,15 +285,18 @@ export async function deployContentFiles(
         return 'Could not detect the installed nanoff version for content-file deployment.';
     }
 
-    const command = buildNanoffDeployCommands([], serialPath, nanoffMajorVersion, fileDeploymentJsonPath)[0];
+    const args = nanoffMajorVersion >= 3
+        ? ['deploy', '--serialport', serialPath, '--file', fileDeploymentJsonPath]
+        : ['--serialport', serialPath, '--filedeployment', fileDeploymentJsonPath];
+    const command = Executor.getShellCommand('nanoff', args, 'deployment');
     output?.appendLine(`Content deployment command: ${command}`);
     if (visible) {
-        const result = await Executor.runInTerminalAndWait(command, 'dotnet', 'deployment');
+        const result = await Executor.runInTerminalAndWait(command, 'dotnet', 'deployment', isCurrentDeployment);
         showCapturedTerminalOutput(result, output);
         return result.success ? null : result.stderr || `Content deployment failed with exit code ${result.exitCode ?? 'unknown'}.`;
     }
 
-    const result = await Executor.runHidden(command, 'deployment');
+    const result = await Executor.runSpawn('nanoff', args, undefined, 'deployment');
     if (result.stdout) {
         output?.appendLine(result.stdout);
     }
@@ -549,12 +553,17 @@ function findContentFilesForDeployment(solutionPath: string, configuration: stri
  * @param deployProjectDir Optional: restrict to this project directory
  * @returns Path to the created JSON file, or null if no files to deploy
  */
-function createFileDeploymentJson(solutionPath: string, configuration: string, deployProjectDir?: string): string | null {
-    const contentFiles = findContentFilesForDeployment(solutionPath, configuration, deployProjectDir);
+function createFileDeploymentJson(solutionPath: string, configuration: string, deployProjectDir?: string, plannedFiles?: FileDeploymentEntry[]): string | null {
+    const contentFiles = plannedFiles ?? findContentFilesForDeployment(solutionPath, configuration, deployProjectDir);
     
     if (contentFiles.length === 0) {
         console.log('No content files found for file deployment');
         return null;
+    }
+    for (const file of contentFiles) {
+        if (!fs.existsSync(file.SourceFilePath)) {
+            throw new Error(`Content file no longer available for deployment: ${file.SourceFilePath}`);
+        }
     }
     
     const deploymentConfig: FileDeploymentConfig = {

@@ -70,7 +70,7 @@ Preview deployment checks reboot confirmation from the device. It retries CLR-on
 
 `nanoFramework.deployment.startAfterDeploy` defaults to `true`: standalone Preview deployment reconnects after the confirmed reboot and explicitly resumes application execution, reporting a failure if it cannot do so. Disable it to request a reboot into wait-for-debugger mode without resuming the application. This requires firmware support for the reboot flags; manually pressing RESET can start the application regardless of this setting. Debug launches retain control of startup and stop-on-entry; v1 deployment behavior is unchanged.
 
-If the project declares content files, Preview deployment keeps the new application waiting until those files have uploaded successfully, then resumes it only when `startAfterDeploy` is enabled. Failure to write the content-deployment manifest, content-upload failures, or a superseding deployment prevent that startup step. Hidden deployment rechecks for supersession after connecting the bridge, immediately before resuming the application. Projects without content files still start directly after assembly deployment when enabled.
+If the project declares content files, Preview deployment keeps the new application waiting until those files have uploaded successfully, then resumes it only when `startAfterDeploy` is enabled. It retains the initial content plan; a planned source file disappearing, failure to write the content-deployment manifest, content-upload failures, or a superseding deployment prevent that startup step. Deployment rechecks for supersession immediately before dispatching terminal commands or bridge operations, including after terminal initialization or bridge connection. Projects without content files still start directly after assembly deployment when enabled.
 
 ### Create solutions and projects
 
@@ -94,7 +94,7 @@ Then select the type of project you want to add.
 
 Finally, choose whether this is a normal stable project or a Preview (v2) project. Stable and Preview projects are created from separate Visual Studio extension templates. The build preparation script downloads pinned stable and Preview VSIX artifacts, verifies their SHA-256 hashes, and extracts each artifact's templates and project-system SDK into a separate family resource directory.
 
-The Preview VSIX is pinned to 2022.14.4.1 rather than the gallery's moving latest version. Updating this pin requires updating its download URL, SHA-256 hash, and template package expectations together.
+The Preview VSIX is pinned to 2022.14.4.4 rather than the gallery's moving latest version. Updating this pin requires updating its download URL, SHA-256 hash, and template package expectations together.
 
 The selected template is authoritative for the complete project family, including CoreLibrary, TestFramework, package references, runsettings, and build tooling. Preview projects must be used with preview v2 device firmware and compatible Preview libraries. Stable and Preview libraries cannot be mixed in the same project or solution build.
 

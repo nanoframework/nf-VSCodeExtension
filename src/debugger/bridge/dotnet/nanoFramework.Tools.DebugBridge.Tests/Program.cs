@@ -16,6 +16,7 @@ var tests = new (string Name, Action Run)[]
     ("v2 assembly", V2Assembly),
     ("preview v2 JSON symbols", PreviewV2JsonSymbols),
     ("standalone deploy reboot option", StandaloneDeployRebootOption),
+    ("standalone commands reject unspecified devices", StandaloneCommandsRejectUnspecifiedDevices),
     ("optional application startup after confirmed reboot", OptionalApplicationStartup),
     ("deferred startup without a connection fails explicitly", DeferredStartupWithoutConnection),
     ("wait for debugger across reboot retries", WaitForDebuggerRetries),
@@ -56,6 +57,40 @@ static void StandaloneDeployRebootOption()
     var standalone = JsonSerializer.Deserialize<DeployArgs>("""{"assembliesPath":"app","rebootAfterDeploy":true}""")!;
     Assert(!debug.RebootAfterDeploy, "Debug deployments must not reboot before StartExecution.");
     Assert(standalone.RebootAfterDeploy, "Standalone deployments must request a reboot.");
+}
+
+static void StandaloneCommandsRejectUnspecifiedDevices()
+{
+    var entryPoint = typeof(DebugBridgeSession).Assembly.EntryPoint!;
+    var originalError = Console.Error;
+    var originalOutput = Console.Out;
+    try
+    {
+        foreach (var device in new[] { "", " \t " })
+        {
+            foreach (var command in new[]
+            {
+                new[] { "--deploy", Path.GetTempPath(), device, "none" },
+                new[] { "--resume", device, "none" }
+            })
+            {
+                using var error = new StringWriter();
+                using var output = new StringWriter();
+                Console.SetError(error);
+                Console.SetOut(output);
+                var result = entryPoint.Invoke(null, new object[] { command });
+                var exitCode = result is Task<int> task ? task.GetAwaiter().GetResult() : (int)result!;
+                Assert(exitCode == 1, "An unspecified device must be rejected.");
+                Assert(error.ToString().Contains("non-empty device identifier"), "Expected a device validation diagnostic.");
+                Assert(!output.ToString().Contains("Connecting"), "Invalid devices must fail before connecting.");
+            }
+        }
+    }
+    finally
+    {
+        Console.SetError(originalError);
+        Console.SetOut(originalOutput);
+    }
 }
 
 static void ConfirmedRebootRetryAndFallback()

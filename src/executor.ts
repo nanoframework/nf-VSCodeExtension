@@ -208,7 +208,7 @@ export class Executor {
     /**
      * Runs a command in a visible terminal and waits for its exit code.
      */
-    public static async runInTerminalAndWait(command: string, terminal: string = "dotnet", kind: ExecutionKind = 'tooling'): Promise<TerminalExecutionResult> {
+    public static async runInTerminalAndWait(command: string, terminal: string = "dotnet", kind: ExecutionKind = 'tooling', isCurrent?: () => boolean): Promise<TerminalExecutionResult> {
         const useWsl = this.shouldUseWsl(kind);
         const terminalId = useWsl ? `${terminal}-${kind}-wsl` : terminal;
         if (this.terminals[terminalId] === undefined) {
@@ -220,7 +220,16 @@ export class Executor {
         const targetTerminal = this.terminals[terminalId];
         targetTerminal.show();
 
+        const cancelled = (): TerminalExecutionResult => ({
+            success: false,
+            status: 'failure',
+            stderr: 'Deploy cancelled - a newer deploy was started.',
+            exitCode: null
+        });
         const runWithoutShellIntegration = async (): Promise<TerminalExecutionResult> => {
+            if (isCurrent && !isCurrent()) {
+                return cancelled();
+            }
             const nativeWindows = os.platform() === 'win32' && !useWsl;
             const result = await this.runSpawn(
                 nativeWindows ? 'powershell.exe' : 'bash',
@@ -253,6 +262,9 @@ export class Executor {
 
         let execution: vscode.TerminalShellExecution;
         try {
+            if (isCurrent && !isCurrent()) {
+                return cancelled();
+            }
             execution = shellIntegration.executeCommand(
                 useWsl ? this.getWslShellCommand(command, process.cwd()) : command);
         } catch {
@@ -563,6 +575,15 @@ export class Executor {
 
     private static shellQuote(value: string): string {
         return `'${value.replace(/'/g, `'"'"'`)}'`;
+    }
+
+    public static getShellCommand(command: string, args: string[], kind: ExecutionKind): string {
+        const useWsl = this.shouldUseWsl(kind);
+        const nativeWindows = os.platform() === 'win32' && !useWsl;
+        return `${command} ${args.map(value => {
+            const argument = useWsl ? toWslPathArgument(value) : value;
+            return nativeWindows ? `'${argument.replace(/'/g, "''")}'` : this.shellQuote(argument);
+        }).join(' ')}`;
     }
 
     private static terminals: { [id: string]: vscode.Terminal } = {};
