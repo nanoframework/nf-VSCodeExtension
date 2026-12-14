@@ -19,7 +19,7 @@
     }
   ],
   "engines": {
-    "vscode": "^1.138.0"
+    "vscode": "^1.150.0"
   },
   "repository": {
     "type": "git",
@@ -431,10 +431,10 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^26.6.11",
     "@types/semver": "^7.8.0",
-    "@types/vscode": "^1.138.0",
+    "@types/vscode": "^1.150.0",
     "@vscode/test-electron": "^3.1.0",
     "eslint": "^10.16.0",
-    "glob": "^14.0.7",
+    "glob": "^15.0.3",
     "gulp": "^5.0.1",
     "mocha": "^12.0.3",
     "nerdbank-gitversioning": "^3.10.94",
@@ -443,14 +443,14 @@
     "typescript": "^5.9.3",
     "webpack": "^5.113.0",
     "@vscode/vsce": "^4.1.1",
-    "typescript-eslint": "^8.74.0",
-    "webpack-cli": "^7.3.1"
+    "typescript-eslint": "^8.75.0",
+    "webpack-cli": "^7.3.3"
   },
   "dependencies": {
     "@serialport/parser-readline": "^13.0.0",
     "@vscode/debugadapter": "^1.68.0",
     "@vscode/debugprotocol": "^1.68.0",
-    "axios": "^1.21.1",
+    "axios": "^1.22.0",
     "extract-zip": "^2.0.1",
     "semver": "^7.8.6",
     "serialport": "^13.0.0",
