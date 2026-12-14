@@ -77,9 +77,9 @@ $vsExtensions = @(
     @{
         Family = "v2"
         GalleryId = "bf694e17-fa5f-4877-9317-6d3664b2689a"
-        Version = "v2022.14.4.1"
-        Url = "https://www.vsixgallery.com/extensions/bf694e17-fa5f-4877-9317-6d3664b2689a/.NET%20nanoFramework%20Extension%20v2022.14.4.1.vsix"
-        Sha256 = "3DDD1A26B8970E4A773370EFAECBDD0C643789BC3CAB4718F438E925BF5ABDE6"
+        Version = "v2022.14.4.4"
+        Url = "https://www.vsixgallery.com/extensions/bf694e17-fa5f-4877-9317-6d3664b2689a/.NET%20nanoFramework%20Extension%20v2022.14.4.4.vsix"
+        Sha256 = "14D8403009918644FABE77A99508C8C8A6338D3EECCF4B27E68DC13BF5B3A49B"
         SdkVersion = "v2.0"
     }
 )
