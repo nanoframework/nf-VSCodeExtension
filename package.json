@@ -19,7 +19,7 @@
     }
   ],
   "engines": {
-    "vscode": "^1.138.0"
+    "vscode": "^1.150.0"
   },
   "repository": {
     "type": "git",
