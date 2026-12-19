@@ -670,13 +670,47 @@ async function initializeExtensionInBackground(): Promise<void> {
 }
 
 /**
- * Installs a .NET tool globally using `dotnet tool install -g`.
+ * Gets the highest valid version for the installed major version.
+ * Prereleases are included only when the installed tool itself is a prerelease.
+ */
+export function getLatestToolVersion(versions: string[], installedVersion: string): string | undefined {
+    const parsedInstalledVersion = semver.valid(installedVersion);
+    if (!parsedInstalledVersion) {
+        return undefined;
+    }
+
+    const majorVersion = semver.major(parsedInstalledVersion);
+    const includePrereleases = semver.prerelease(parsedInstalledVersion) !== null;
+    let latestVersion: string | undefined;
+
+    for (const version of versions) {
+        const validVersion = semver.valid(version);
+        if (validVersion) {
+            const prerelease = semver.prerelease(validVersion);
+            if (
+                semver.major(validVersion) === majorVersion &&
+                (prerelease === null || includePrereleases) &&
+                (!latestVersion || semver.gt(validVersion, latestVersion))) {
+                latestVersion = validVersion;
+            }
+        }
+    }
+
+    return latestVersion;
+}
+
+/**
+ * Updates a .NET tool globally using `dotnet tool update -g`.
  * Uses execFile with separate arguments to avoid shell injection vulnerabilities.
  * @param toolName The name of the .NET tool to install.
+ * @param version The exact NuGet package version to install.
  * @returns A promise that resolves when the installation is complete.
  */
-async function installDotNetTool(toolName: string): Promise<void> {
-    const result = await Executor.runExecFile('dotnet', ['tool', 'install', '-g', toolName]);
+async function installDotNetTool(toolName: string, version: string): Promise<void> {
+    const result = await Executor.runExecFile(
+        'dotnet',
+        ['tool', 'update', '-g', toolName, '--version', version]
+    );
     if (!result.success) {
         const error = result.stderr || `dotnet exited with code ${result.exitCode}`;
         console.error(`Error installing ${toolName}: ${error}`);
@@ -702,19 +736,20 @@ async function checkDotNetToolInstalled(toolName: string): Promise<void> {
         }
 
         // Use regex to extract the version number from the CLI output
-        const regexResult = (result.stderr || '').match(/(\d+\.\d+\.\d+)/);
+        const versionOutput = `${result.stdout || ''}\n${result.stderr || ''}`;
+        const regexResult = versionOutput.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
 
         if (regexResult && regexResult.length > 0) {
             const installedVersion = regexResult[0];
 
             try {
                 const versions = await NuGetService.getPackageVersions('nanoff');
-                const latestVersion = versions[0];
+                const latestVersion = getLatestToolVersion(versions, installedVersion);
 
                 // Compare installed version with the latest version
                 if (latestVersion && semver.gt(latestVersion, installedVersion)) {
                     vscode.window.showInformationMessage('A new version of nanoff is available. Updating.');
-                    await installDotNetTool('nanoff');
+                    await installDotNetTool('nanoff', latestVersion);
                 }
             } catch (updateError) {
                 console.log(`Could not check for or install ${toolName} updates: ${updateError}`);
