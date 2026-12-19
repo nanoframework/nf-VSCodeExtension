@@ -77,9 +77,9 @@ $vsExtensions = @(
     @{
         Family = "v2"
         GalleryId = "bf694e17-fa5f-4877-9317-6d3664b2689a"
-        Version = "v2022.14.4.4"
-        Url = "https://www.vsixgallery.com/extensions/bf694e17-fa5f-4877-9317-6d3664b2689a/.NET%20nanoFramework%20Extension%20v2022.14.4.4.vsix"
-        Sha256 = "14D8403009918644FABE77A99508C8C8A6338D3EECCF4B27E68DC13BF5B3A49B"
+        Version = "v2022.14.3.3"
+        Url = "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/nanoframework/vsextensions/nanoframework-vs2022-extension/2022.14.3.3/vspackage"
+        Sha256 = "FA2F8FA7B491355F41D015F347ED5C8E0BC7764B852E919F5A4E3C63C5AC2F90"
         SdkVersion = "v2.0"
     }
 )
