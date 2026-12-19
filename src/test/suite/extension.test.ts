@@ -22,7 +22,7 @@ import {
 } from '../../debugger/bridge/nanoBridge';
 import { cleanBinFiles, deployContentFiles, deployPreviewAssemblies, deployPreviewProject, Dotnet, getPreviewMetadataTaskPath, getProjectFamily, validateNanoFrameworkBuildTarget } from '../../dotnet';
 import { ExecutionKind, Executor } from '../../executor';
-import { NanoDebugConfigurationProvider } from '../../extension';
+import { getLatestToolVersion, NanoDebugConfigurationProvider } from '../../extension';
 import { NuGetManager, NuGetService, selectNugetSources } from '../../nuget';
 import { validatePrerequisites } from '../../prerequisites';
 import { getTemplatePackages } from '../../projectTemplates';
@@ -37,6 +37,49 @@ suite('Extension Test Suite', () => {
 	test('Sample test', () => {
 		assert.strictEqual(-1, [1, 2, 3].indexOf(5));
 		assert.strictEqual(-1, [1, 2, 3].indexOf(0));
+	});
+
+	test('Gets the highest stable package version without prereleases', () => {
+		assert.strictEqual(
+			getLatestToolVersion(['3.0.0-preview.15', '2.5.175', '2.5.174'], '2.5.174'),
+			'2.5.175'
+		);
+	});
+
+	test('Ignores prerelease and malformed package versions', () => {
+		assert.strictEqual(
+			getLatestToolVersion(['4.0.0-preview.1', 'not-a-version', '2.0.0'], '2.0.0'),
+			'2.0.0'
+		);
+		assert.strictEqual(
+			getLatestToolVersion(['4.0.0-preview.1', 'not-a-version'], '4.0.0-preview.1'),
+			'4.0.0-preview.1'
+		);
+	});
+
+	test('Selects updates only within the installed major version', () => {
+		const versions = [
+			'3.1.0',
+			'3.0.0-preview.15',
+			'2.5.175',
+			'2.5.174'
+		];
+
+		assert.strictEqual(getLatestToolVersion(versions, '2.5.174'), '2.5.175');
+		assert.strictEqual(getLatestToolVersion(versions, '3.0.0-preview.14'), '3.1.0');
+	});
+
+	test('Updates within the v3 preview line', () => {
+		const versions = [
+			'3.0.0-preview.15',
+			'3.0.0-preview.14',
+			'2.5.175'
+		];
+
+		assert.strictEqual(
+			getLatestToolVersion(versions, '3.0.0-preview.14'),
+			'3.0.0-preview.15'
+		);
 	});
 
 	for (const request of ['launch', 'attach']) {
