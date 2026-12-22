@@ -12,6 +12,7 @@ var tests = new (string Name, Action Run)[]
     ("missing native assembly", MissingNativeAssembly),
     ("mismatched native contract hash", MismatchedNativeContractHash),
     ("managed-only assembly", ManagedOnlyAssembly),
+    ("inline display for simple value types", InlineValueTypeDisplay),
     ("concatenated deployment image", ConcatenatedDeploymentImage),
     ("v2 assembly", V2Assembly),
     ("preview v2 JSON symbols", PreviewV2JsonSymbols),
@@ -245,6 +246,22 @@ static void ManagedOnlyAssembly()
         PeFormat.V2);
 
     Assert(result.IsCompatible, result.FormatMessage());
+}
+
+static void InlineValueTypeDisplay()
+{
+    var display = DebugBridgeSession.FormatValueTypeSummary("Point",
+    [
+        ("X", "System.Int32", "10"),
+        ("Y", "Int32", "20")
+    ]);
+
+    Assert(display == "Point { X = 10, Y = 20 }", $"Unexpected value type display: {display}");
+    Assert(DebugBridgeSession.FormatValueTypeSummary("Wrapped", [("Value", "SomeClass", "{SomeClass}")]) == null,
+        "Complex fields must keep the standard expandable display.");
+    Assert(DebugBridgeSession.FormatValueTypeSummary("TooMany", Enumerable.Range(0, 5)
+        .Select(index => ($"Value{index}", "Int32", index.ToString())).ToArray()) == null,
+        "Large value types must not be eagerly summarized.");
 }
 
 static void ConcatenatedDeploymentImage()
