@@ -3438,7 +3438,7 @@ public class DebugBridgeSession : IDisposable
         }
         else if (runtimeValue.IsValueType)
         {
-            value = $"{{{typeName}}}";
+            value = TryGetInlineValueTypeDisplay(runtimeValue, typeName) ?? $"{{{typeName}}}";
             // If it has fields, allow expansion
             if (runtimeValue.NumOfFields > 0)
             {
@@ -3491,6 +3491,92 @@ public class DebugBridgeSession : IDisposable
             Type = typeName,
             VariablesReference = childRef
         };
+    }
+
+    private string? TryGetInlineValueTypeDisplay(RuntimeValue runtimeValue, string typeName)
+    {
+        const uint maxFields = 4;
+        uint numFields = runtimeValue.NumOfFields;
+        if (_engine == null || numFields == 0 || numFields > maxFields)
+        {
+            return null;
+        }
+
+        uint typeDescriptor = runtimeValue.Type;
+        uint assemblyIndex = (typeDescriptor >> 16) & 0xFFFF;
+        var fields = new List<(string Name, string Type, string Value)>((int)numFields);
+
+        try
+        {
+            for (uint offset = 0; offset < numFields; offset++)
+            {
+                var fieldValue = runtimeValue.GetField(offset, 0);
+                if (fieldValue == null || (!fieldValue.IsPrimitive && fieldValue.DataType != nanoClrDataType.DATATYPE_STRING))
+                {
+                    return null;
+                }
+
+                string? fieldName = TryResolveFieldName(typeDescriptor, assemblyIndex, offset, numFields);
+                if (fieldName == null)
+                {
+                    return null;
+                }
+
+                int qualifierIndex = fieldName.LastIndexOf("::", StringComparison.Ordinal);
+                if (qualifierIndex >= 0)
+                {
+                    fieldName = fieldName[(qualifierIndex + 2)..];
+                }
+
+                if (string.IsNullOrEmpty(fieldName) || fieldName.Equals($"field{offset}", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
+                string fieldType = GetTypeName(fieldValue);
+                string fieldDisplayValue;
+                if (fieldValue.DataType == nanoClrDataType.DATATYPE_STRING)
+                {
+                    string stringValue = fieldValue.Value?.ToString() ?? string.Empty;
+                    fieldDisplayValue = $"\"{stringValue.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n")}\"";
+                }
+                else
+                {
+                    fieldDisplayValue = fieldValue.Value?.ToString() ?? "null";
+                }
+
+                fields.Add((fieldName, fieldType, fieldDisplayValue));
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDebug($"Could not create inline value type display for {typeName}: {ex.Message}");
+            return null;
+        }
+
+        return FormatValueTypeSummary(typeName, fields);
+    }
+
+    internal static string? FormatValueTypeSummary(
+        string typeName,
+        IReadOnlyList<(string Name, string Type, string Value)> fields)
+    {
+        const int maxFields = 4;
+        if (fields.Count == 0 || fields.Count > maxFields || fields.Any(field => !IsSimpleDisplayType(field.Type)))
+        {
+            return null;
+        }
+
+        return $"{typeName} {{ {string.Join(", ", fields.Select(field => $"{field.Name} = {field.Value}"))} }}";
+    }
+
+    private static bool IsSimpleDisplayType(string typeName)
+    {
+        string simpleName = typeName[(typeName.LastIndexOf('.') + 1)..];
+        return simpleName is
+            "Boolean" or "SByte" or "Byte" or "Char" or
+            "Int16" or "UInt16" or "Int32" or "UInt32" or
+            "Int64" or "UInt64" or "Single" or "Double" or "String";
     }
 
     /// <summary>

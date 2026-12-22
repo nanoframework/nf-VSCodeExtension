@@ -200,6 +200,8 @@ Click the arrow next to complex objects to expand and view their properties:
         [1]: "Second"
 ```
 
+Small value types with up to four primitive or string fields and resolvable field names also show those fields inline in the Variables panel. They remain expandable; larger or complex values keep the normal type-only summary.
+
 ### Watch Expressions
 
 Add expressions to the Watch panel to monitor their values:
