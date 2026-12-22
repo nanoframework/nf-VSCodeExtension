@@ -173,7 +173,7 @@ The extension provides full debugging support for .NET nanoFramework application
 | Feature | Description |
 | ------- | ----------- |
 | **Breakpoints** | Set breakpoints by clicking in the gutter or pressing `F9` |
-| **Step Through Code** | Step Over (`F10`) currently like Continue, Step Into (`F11`), Step Out (`Shift+F11`) |
+| **Step Through Code** | Step Over (`F10`), Step Into (`F11`), Step Out (`Shift+F11`) |
 | **Variable Inspection** | View local variables, arguments, and object properties |
 | **Watch Expressions** | Add expressions to the Watch panel |
 | **Call Stack** | View the current call stack with source locations |
@@ -297,8 +297,6 @@ This extension works on:
 32-bit operating systems are not supported.
 
 ## Known Issues
-
-Step over in debug mode is like continue so far. We're activey working on improving this. You can setup as many break points as you want, so, if you need an equivalent of setp over, you can do this!
 
 The new `.slnx` solution format is supported on Windows (Visual Studio Build Tools with MSBuild 17.12+). On Linux and macOS, `.slnx` support requires a recent Mono installation that includes an updated MSBuild. If your Mono version does not support `.slnx`, use the classic `.sln` format instead.
 

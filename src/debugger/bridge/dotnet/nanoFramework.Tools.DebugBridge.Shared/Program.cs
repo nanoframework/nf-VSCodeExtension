@@ -476,12 +476,12 @@ class Program
             return new BridgeResponse { Id = request.Id, Success = false, Error = "Invalid stack trace arguments" };
         }
 
-        var frames = await _session.GetStackTrace(args.ThreadId, args.StartFrame, args.Levels);
+        var (frames, totalFrames) = await _session.GetStackTrace(args.ThreadId, args.StartFrame, args.Levels);
         return new BridgeResponse
         {
             Id = request.Id,
             Success = true,
-            Data = new { frames = frames, totalFrames = frames.Count }
+            Data = new { frames = frames, totalFrames }
         };
     }
 

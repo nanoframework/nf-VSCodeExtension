@@ -168,32 +168,7 @@ export class NanoRuntime extends EventEmitter {
         this._bridge.on('stopped', (reason: StoppedReason, threadId: number, exception?: string) => {
             this._isPaused = true;
             this.log(`Stopped event received: reason=${reason}, threadId=${threadId}`);
-            switch (reason) {
-                case 'entry':
-                    this.emit('stopOnEntry');
-                    break;
-                case 'step':
-                    this.emit('stopOnStep');
-                    break;
-                case 'breakpoint':
-                    this.emit('stopOnBreakpoint');
-                    break;
-                case 'exception':
-                    this.emit('stopOnException', exception);
-                    break;
-                case 'data breakpoint':
-                    this.emit('stopOnDataBreakpoint');
-                    break;
-                case 'pause':
-                    // Treat pause as entry for attach scenarios
-                    this.emit('stopOnEntry');
-                    break;
-                default:
-                    // Default to entry for unknown reasons
-                    this.log(`Unknown stop reason: ${reason}, treating as entry`);
-                    this.emit('stopOnEntry');
-                    break;
-            }
+            this.emit('stopped', reason, threadId, exception);
         });
 
         this._bridge.on('breakpointValidated', (bp: INanoBreakpoint) => {
@@ -507,37 +482,51 @@ export class NanoRuntime extends EventEmitter {
     /**
      * Continue execution
      */
-    public async continue(): Promise<void> {
-        this._isPaused = false;
-        await this._bridge.continue();
+    public async continue(threadId: number): Promise<void> {
+        await this.resume('continue', threadId, () => this._bridge.continue(threadId));
     }
 
     /**
      * Step over
      */
-    public async stepOver(): Promise<void> {
-        await this._bridge.stepOver();
+    public async stepOver(threadId: number): Promise<void> {
+        await this.resume('step over', threadId, () => this._bridge.stepOver(threadId));
     }
 
     /**
      * Step into
      */
-    public async stepIn(): Promise<void> {
-        await this._bridge.stepIn();
+    public async stepIn(threadId: number): Promise<void> {
+        await this.resume('step into', threadId, () => this._bridge.stepIn(threadId));
     }
 
     /**
      * Step out
      */
-    public async stepOut(): Promise<void> {
-        await this._bridge.stepOut();
+    public async stepOut(threadId: number): Promise<void> {
+        await this.resume('step out', threadId, () => this._bridge.stepOut(threadId));
+    }
+
+    /**
+     * Run a command that resumes the device. VS Code considers the device as running as soon as it's requested, so it
+     * has to be told when it didn't.
+     */
+    private async resume(name: string, threadId: number, command: () => Promise<boolean>): Promise<void> {
+        this._isPaused = false;
+        if (!await command()) {
+            this._isPaused = true;
+            this.emit('output', `Failed to ${name}. Check the device connection.`, 'stderr');
+            this.emit('stopped', 'pause', threadId);
+        }
     }
 
     /**
      * Pause execution
      */
-    public async pause(): Promise<void> {
-        await this._bridge.pause();
+    public async pause(threadId: number): Promise<void> {
+        if (!await this._bridge.pause(threadId)) {
+            this.emit('output', 'Failed to pause. Check the device connection.', 'stderr');
+        }
     }
 
     /**
