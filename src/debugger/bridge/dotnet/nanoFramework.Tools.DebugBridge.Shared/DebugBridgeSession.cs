@@ -602,7 +602,12 @@ public class DebugBridgeSession : IDisposable
             LogDebug($"Continuing execution (thread {threadId})");
             await StopExecutionMonitor();
             SetInternalBreakpoint(null);
-            ResumeAndMonitor();
+            if (!await ResumeExecution())
+            {
+                LogError("Failed to resume execution");
+                return false;
+            }
+            ResumeAndMonitor(resumeExecution: Task.FromResult(true));
             return true;
         }
         catch (Exception ex)
@@ -707,7 +712,14 @@ public class DebugBridgeSession : IDisposable
                 return false;
             }
 
-            ResumeAndMonitor(stepper);
+            if (!await ResumeExecution())
+            {
+                SetInternalBreakpoint(null);
+                LogError("Failed to start step execution");
+                return false;
+            }
+
+            ResumeAndMonitor(stepper, Task.FromResult(true));
             return true;
         }
         catch (Exception ex)
@@ -720,13 +732,13 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Resume the execution and wait in the background for the device to stop
     /// </summary>
-    private void ResumeAndMonitor(SourceStepper? stepper = null)
+    private void ResumeAndMonitor(SourceStepper? stepper = null, Task<bool>? resumeExecution = null)
     {
         _executionMonitorCts?.Cancel();
         _executionMonitorCts = new CancellationTokenSource();
         _stopReported = false;
         var token = _executionMonitorCts.Token;
-        _executionMonitor = Task.Run(() => MonitorExecution(stepper, token));
+        _executionMonitor = Task.Run(() => MonitorExecution(stepper, token, resumeExecution));
     }
 
     private Task<bool> ResumeExecution()
@@ -760,10 +772,10 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Resume the execution, wait for the device to stop and complete the step in progress if any
     /// </summary>
-    private async Task MonitorExecution(SourceStepper? stepper, CancellationToken cancellationToken)
+    private async Task MonitorExecution(SourceStepper? stepper, CancellationToken cancellationToken, Task<bool>? resumeExecution = null)
     {
         // Don't wait for it: the library sleeps for 500ms after the device replies, which adds up when stepping
-        var resume = ResumeExecution();
+        var resume = resumeExecution ?? ResumeExecution();
 
         try
         {
@@ -780,7 +792,7 @@ public class DebugBridgeSession : IDisposable
                     if (stepper != null && !_engine.IsConnectedTonanoCLR)
                     {
                         LogDebug("Lost the device while stepping");
-                        await HandleDeviceRebootDuringDebug();
+                        await HandleDeviceRebootDuringDebug(cancellationToken);
                         return;
                     }
                     continue;
@@ -3243,7 +3255,7 @@ public class DebugBridgeSession : IDisposable
     /// Handle device reboot that occurred during a debug operation (like stepping).
     /// This can happen when stepping over native code that causes a device reset.
     /// </summary>
-    private async Task HandleDeviceRebootDuringDebug()
+    private async Task HandleDeviceRebootDuringDebug(CancellationToken cancellationToken)
     {
         LogDebug("Handling device reboot during debug operation...");
         
@@ -3251,12 +3263,12 @@ public class DebugBridgeSession : IDisposable
         {
             // Wait for device to come back up
             LogDebug("Waiting for device to restart...");
-            await Task.Delay(500);
+            await Task.Delay(500, cancellationToken);
             
             // Try to reconnect
             for (int attempt = 0; attempt < 20; attempt++)
             {
-                await Task.Delay(500);
+                await Task.Delay(500, cancellationToken);
                 
                 if (_engine.IsConnectedTonanoCLR)
                 {
@@ -3270,6 +3282,7 @@ public class DebugBridgeSession : IDisposable
             if (!_engine.IsConnectedTonanoCLR)
             {
                 LogDebug("Failed to reconnect after unexpected reboot");
+                _stopReported = true;
                 RaiseEvent("stopped", new StoppedEventBody
                 {
                     Reason = "exception",
@@ -3304,7 +3317,7 @@ public class DebugBridgeSession : IDisposable
             try
             {
                 _engine.PauseExecution();
-                await Task.Delay(200);
+                await Task.Delay(200, cancellationToken);
             }
             catch (Exception pauseEx)
             {
@@ -3314,7 +3327,7 @@ public class DebugBridgeSession : IDisposable
             // Wait for a thread to appear
             for (int i = 0; i < 20; i++)
             {
-                await Task.Delay(200);
+                await Task.Delay(200, cancellationToken);
                 
                 // Check execution state
                 var state = _engine.GetExecutionMode();
@@ -3332,7 +3345,7 @@ public class DebugBridgeSession : IDisposable
                     {
                         LogDebug("Pausing execution to regain control...");
                         _engine.PauseExecution();
-                        await Task.Delay(100);
+                        await Task.Delay(100, cancellationToken);
                     }
                     
                     // Verify we're now stopped
@@ -3342,6 +3355,8 @@ public class DebugBridgeSession : IDisposable
                     if (isStopped)
                     {
                         // Send stopped event
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _stopReported = true;
                         RaiseEvent("stopped", new StoppedEventBody
                         {
                             Reason = "step",
@@ -3360,9 +3375,14 @@ public class DebugBridgeSession : IDisposable
             // Start breakpoint polling
             ResumeAndMonitor();
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             LogDebug($"Error handling device reboot: {ex.Message}");
+            _stopReported = true;
             RaiseEvent("stopped", new StoppedEventBody
             {
                 Reason = "exception",

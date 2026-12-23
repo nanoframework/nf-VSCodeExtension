@@ -140,6 +140,7 @@ export class NanoRuntime extends EventEmitter {
     // Debug state
     private _isRunning = false;
     private _isPaused = false;
+    private _sessionGeneration = 0;
     private _verbose = false;
     private _verbosity = 'none';
 
@@ -153,6 +154,21 @@ export class NanoRuntime extends EventEmitter {
             normalized = normalized.toLowerCase();
         }
         return normalized;
+    }
+
+    private updateStoredBreakpoint(bp: INanoBreakpoint): INanoBreakpoint {
+        for (const bps of this._breakpoints.values()) {
+            const stored = bps.find(candidate => candidate.id === bp.id);
+            if (stored) {
+                stored.verified = bp.verified;
+                if (bp.line && bp.line > 0) {
+                    stored.line = bp.line;
+                }
+                return stored;
+            }
+        }
+
+        return bp;
     }
 
     constructor() {
@@ -172,7 +188,8 @@ export class NanoRuntime extends EventEmitter {
         });
 
         this._bridge.on('breakpointValidated', (bp: INanoBreakpoint) => {
-            this.emit('breakpointValidated', bp);
+            const stored = this.updateStoredBreakpoint(bp);
+            this.emit('breakpointValidated', stored);
         });
 
         this._bridge.on('output', (text: string, category: string) => {
@@ -181,6 +198,7 @@ export class NanoRuntime extends EventEmitter {
 
         this._bridge.on('terminated', () => {
             this._isRunning = false;
+            this._sessionGeneration++;
             this.emit('end');
         });
     }
@@ -196,6 +214,7 @@ export class NanoRuntime extends EventEmitter {
         verbosity?: string,
         runtimeVersion?: BridgeFamily
     ): Promise<boolean> {
+        this._sessionGeneration++;
         this._verbose = verbose || false;
         this._verbosity = verbosity || (verbose ? 'debug' : 'none');
         
@@ -272,6 +291,7 @@ export class NanoRuntime extends EventEmitter {
         verbosity?: string,
         runtimeVersion?: BridgeFamily
     ): Promise<boolean> {
+        this._sessionGeneration++;
         this._verbose = verbose || false;
         this._verbosity = verbosity || (verbose ? 'debug' : 'none');
         
@@ -513,7 +533,11 @@ export class NanoRuntime extends EventEmitter {
      */
     private async resume(name: string, threadId: number, command: () => Promise<boolean>): Promise<void> {
         this._isPaused = false;
+        const generation = this._sessionGeneration;
         if (!await command()) {
+            if (!this._isRunning || generation !== this._sessionGeneration) {
+                return;
+            }
             this._isPaused = true;
             this.emit('output', `Failed to ${name}. Check the device connection.`, 'stderr');
             this.emit('stopped', 'pause', threadId);
@@ -590,6 +614,7 @@ export class NanoRuntime extends EventEmitter {
      */
     public async terminate(): Promise<void> {
         this.log('Terminating debug session');
+        this._sessionGeneration++;
         await this._bridge.terminate();
         this._isRunning = false;
     }
@@ -599,6 +624,7 @@ export class NanoRuntime extends EventEmitter {
      */
     public async disconnect(terminateDebuggee: boolean): Promise<void> {
         this.log(`Disconnecting (terminate: ${terminateDebuggee})`);
+        this._sessionGeneration++;
         await this._bridge.disconnect(terminateDebuggee);
         this._isRunning = false;
     }

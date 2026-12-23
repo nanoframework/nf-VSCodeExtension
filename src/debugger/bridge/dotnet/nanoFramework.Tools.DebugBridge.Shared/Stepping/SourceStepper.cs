@@ -78,7 +78,8 @@ internal sealed class SourceStepper
         }
 
         _hasSource = statement != null;
-        Definition = Arm(kind, _hasSource ? depth : frames.Count - 1, statement);
+        int armDepth = kind == StepKind.Out ? frames.Count - 1 : (_hasSource ? depth : frames.Count - 1);
+        Definition = Arm(kind, armDepth, statement);
     }
 
     /// <summary>
