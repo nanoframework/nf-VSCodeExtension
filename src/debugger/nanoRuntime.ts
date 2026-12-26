@@ -270,7 +270,7 @@ export class NanoRuntime extends EventEmitter {
             }
             if (!executionStarted) {
                 this.log(executionStarted === undefined
-                    ? 'Start execution timed out; the device may still be starting.'
+                    ? 'Start execution failed because the bridge was unavailable or exited without a response.'
                     : 'Failed to start execution after retry');
                 return false;
             }

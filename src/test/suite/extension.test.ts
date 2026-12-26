@@ -301,7 +301,7 @@ suite('Extension Test Suite', () => {
 		assert.match(String(output[0]?.[0]), /timed out.*state is unknown/i);
 	});
 
-	test('Does not retry a launch when its response times out', async () => {
+	test('Does not retry a launch when the bridge gives no response', async () => {
 		const runtime = new NanoRuntime();
 		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
 		bridge.initialize = async () => true;
@@ -314,6 +314,28 @@ suite('Extension Test Suite', () => {
 
 		assert.strictEqual(await runtime.start('/app'), false);
 		assert.strictEqual(starts, 1);
+	});
+
+	test('Waits for the bridge launch response without a deadline', async () => {
+		const bridge = new NanoBridge();
+		let timeout: number | null | undefined;
+		Reflect.set(bridge, 'sendCommand', async (_command: string, _args: unknown, timeoutMs: number | null) => {
+			timeout = timeoutMs;
+			return { success: true };
+		});
+
+		assert.strictEqual(await bridge.startExecution(true), true);
+		assert.strictEqual(timeout, null);
+	});
+
+	test('Completes pending launch requests when the bridge exits', async () => {
+		const bridge = new NanoBridge();
+		const stdin = new PassThrough();
+		Reflect.set(bridge, '_process', { stdin });
+		const start = bridge.startExecution(true);
+		Reflect.get(bridge, 'failPendingRequests').call(bridge);
+		assert.strictEqual(await start, undefined);
+		stdin.destroy();
 	});
 
 	test('Requests reboot only for standalone deployment, not debug deployment', async () => {

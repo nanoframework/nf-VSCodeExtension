@@ -36,7 +36,9 @@ var tests = new (string Name, Action Run)[]
     ("steps use the executing user frame", StepsUseExecutingUserFrame),
     ("breakpoints and thread exit end a step", BreakpointAndThreadExitEndStep),
     ("failed internal breakpoint removal is retried", FailedInternalBreakpointRemovalIsRetried),
-    ("failed pending breakpoint installation stays unverified", FailedPendingBreakpointInstallationStaysUnverified)
+    ("failed pending breakpoint installation stays unverified", FailedPendingBreakpointInstallationStaysUnverified),
+    ("monitor waits for recovery before cancelling its replacement", MonitorWaitsForRecovery),
+    ("stale entry breakpoints report entry stops", StaleEntryBreakpointReportsEntry)
 };
 
 foreach (var test in tests)
@@ -63,6 +65,47 @@ static void CompatibleNativeAssembly()
         PeFormat.V2);
 
     Assert(result.IsCompatible, result.FormatMessage());
+}
+
+static void MonitorWaitsForRecovery()
+{
+    using var session = new DebugBridgeSession();
+    var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    var recovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var replacement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var cts = new CancellationTokenSource();
+    using var registration = cts.Token.Register(() => replacement.TrySetResult());
+    typeof(DebugBridgeSession).GetField("_rebootRecovery", fields)!.SetValue(session, recovery.Task);
+    typeof(DebugBridgeSession).GetField("_executionMonitor", fields)!.SetValue(session, replacement.Task);
+    typeof(DebugBridgeSession).GetField("_executionMonitorCts", fields)!.SetValue(session, cts);
+
+    var stop = (Task)typeof(DebugBridgeSession).GetMethod("StopExecutionMonitor", fields)!.Invoke(session, [true])!;
+    Assert(!stop.IsCompleted && !cts.IsCancellationRequested, "Recovery must finish before the replacement is cancelled.");
+    recovery.SetResult();
+    Assert(stop.Wait(TimeSpan.FromSeconds(5)) && cts.IsCancellationRequested,
+        "The replacement monitor must be cancelled after recovery completes.");
+}
+
+static void StaleEntryBreakpointReportsEntry()
+{
+    using var session = new DebugBridgeSession();
+    var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    typeof(DebugBridgeSession).GetField("_internalBreakpointDef", fields)!.SetValue(session, new BreakpointDef { m_id = -2 });
+    var dirty = typeof(DebugBridgeSession).GetField("_internalBreakpointDirty", fields)!;
+    var stops = new List<StoppedEventBody>();
+    session.OnEvent += (_, evt) =>
+    {
+        if (evt.Body is StoppedEventBody body) stops.Add(body);
+    };
+    var report = typeof(DebugBridgeSession).GetMethod("ReportMonitorStop", fields)!;
+    report.Invoke(session, [new List<BreakpointDef> { new() { m_id = -2, m_pid = 7 } }]);
+    Assert(stops.Count == 1 && stops[0].Reason == "entry" && stops[0].ThreadId == 7,
+        "A stale entry breakpoint must report an entry stop.");
+    Assert((bool)dirty.GetValue(session)!, "Failed entry breakpoint removal must remain pending.");
+
+    report.Invoke(session, [new List<BreakpointDef> { new() { m_id = -2 }, new() { m_id = 4, m_pid = 8 } }]);
+    Assert(stops.Count == 2 && stops[1].Reason == "breakpoint" && stops[1].HitBreakpointIds!.SequenceEqual([4]),
+        "A user breakpoint must take priority over an entry breakpoint.");
 }
 
 static void FailedInternalBreakpointRemovalIsRetried()

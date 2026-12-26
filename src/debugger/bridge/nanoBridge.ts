@@ -171,6 +171,7 @@ export class NanoBridge extends EventEmitter {
             // Handle spawn error (e.g., permission denied)
             this._process.on('error', (err) => {
                 this.logError(`Failed to start bridge process: ${err.message}`);
+                this.failPendingRequests();
                 this.emit('terminated');
             });
 
@@ -192,6 +193,7 @@ export class NanoBridge extends EventEmitter {
             // Handle process exit
             this._process.on('exit', (code) => {
                 this.log(`Bridge process exited with code ${code}`);
+                this.failPendingRequests();
                 this.emit('terminated');
             });
 
@@ -245,10 +247,11 @@ export class NanoBridge extends EventEmitter {
      */
     public async startExecution(stopOnEntry?: boolean): Promise<boolean | undefined> {
         this.log(`startExecution called with stopOnEntry=${stopOnEntry}`);
-        const response = await this.sendCommand('startExecution', { stopOnEntry });
+        // A timed-out launch may still resume the device, so wait for the bridge response or exit.
+        const response = await this.sendCommand('startExecution', { stopOnEntry }, null);
         this.log(`startExecution response: ${JSON.stringify(response)}`);
         if (!response) {
-            this.logError('startExecution: No response received (timeout or bridge died)');
+            this.logError('startExecution: No response received (bridge unavailable or exited)');
             return undefined;
         }
         if (!response.success) {
@@ -467,6 +470,13 @@ export class NanoBridge extends EventEmitter {
         }
     }
 
+    private failPendingRequests(): void {
+        for (const pending of this._pendingRequests.values()) {
+            pending.resolve(null);
+        }
+        this._pendingRequests.clear();
+    }
+
     /**
      * Get the path to the bridge assembly
      */
@@ -486,7 +496,7 @@ export class NanoBridge extends EventEmitter {
      * Send a command to the bridge
      */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    private async sendCommand(command: string, args: any, timeoutMs = 30000): Promise<BridgeResponse | null> {
+    private async sendCommand(command: string, args: any, timeoutMs: number | null = 30000): Promise<BridgeResponse | null> {
         return new Promise((resolve, reject) => {
             if (!this._process || !this._process.stdin) {
                 resolve(null);
@@ -507,12 +517,14 @@ export class NanoBridge extends EventEmitter {
             this._process.stdin.write(json);
 
             // Deployment can include flash writes and several reboot-confirmation waits.
-            setTimeout(() => {
-                if (this._pendingRequests.has(id)) {
-                    this._pendingRequests.delete(id);
-                    resolve(null);
-                }
-            }, timeoutMs);
+            if (timeoutMs !== null) {
+                setTimeout(() => {
+                    if (this._pendingRequests.has(id)) {
+                        this._pendingRequests.delete(id);
+                        resolve(null);
+                    }
+                }, timeoutMs);
+            }
         });
     }
 

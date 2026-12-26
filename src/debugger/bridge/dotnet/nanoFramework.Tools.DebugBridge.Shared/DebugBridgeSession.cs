@@ -114,10 +114,12 @@ public class DebugBridgeSession : IDisposable
     // Current execution state
     private uint[]? _lastThreadList;
     private uint _stoppedThreadId;
+    private readonly object _executionMonitorLock = new();
     private CancellationTokenSource? _executionMonitorCts;
     private Task _executionMonitor = Task.CompletedTask;
+    private Task _rebootRecovery = Task.CompletedTask;
+    private Task<bool> _monitorResume = Task.FromResult(true);
     private SourceStepper? _monitorStepper;
-    private volatile bool _recoveringFromReboot;
     private bool _stopReported;
 
     /// <summary>
@@ -609,7 +611,7 @@ public class DebugBridgeSession : IDisposable
         try
         {
             LogDebug($"Continuing execution (thread {threadId})");
-            await StopExecutionMonitor();
+            await StopExecutionMonitor(finishRebootRecovery: true);
             if (!SetInternalBreakpoint(null))
             {
                 LogError("Failed to clear the internal breakpoint on the device");
@@ -660,7 +662,7 @@ public class DebugBridgeSession : IDisposable
             if (!_engine.PauseExecution())
             {
                 LogError("Failed to pause execution");
-                ResumeAndMonitor(_monitorStepper, Task.FromResult(true));
+                ResumeAndMonitor(_monitorStepper, _monitorResume);
                 return false;
             }
 
@@ -711,7 +713,7 @@ public class DebugBridgeSession : IDisposable
 
         try
         {
-            await StopExecutionMonitor();
+            await StopExecutionMonitor(finishRebootRecovery: true);
 
             uint pid = threadId > 0 ? (uint)threadId : _stoppedThreadId;
             var frames = GetFrames(pid);
@@ -758,12 +760,17 @@ public class DebugBridgeSession : IDisposable
     /// </summary>
     private void ResumeAndMonitor(SourceStepper? stepper = null, Task<bool>? resumeExecution = null)
     {
-        _executionMonitorCts?.Cancel();
-        _executionMonitorCts = new CancellationTokenSource();
-        _stopReported = false;
-        _monitorStepper = stepper;
-        var token = _executionMonitorCts.Token;
-        _executionMonitor = Task.Run(() => MonitorExecution(stepper, token, resumeExecution));
+        lock (_executionMonitorLock)
+        {
+            _executionMonitorCts?.Cancel();
+            _executionMonitorCts = new CancellationTokenSource();
+            _stopReported = false;
+            _monitorStepper = stepper;
+            _monitorResume = resumeExecution ?? ResumeExecution();
+            var token = _executionMonitorCts.Token;
+            var resume = _monitorResume;
+            _executionMonitor = Task.Run(() => MonitorExecution(stepper, token, resume));
+        }
     }
 
     private Task<bool> ResumeExecution()
@@ -785,28 +792,36 @@ public class DebugBridgeSession : IDisposable
 
     private async Task StopExecutionMonitor(bool finishRebootRecovery = false)
     {
-        // Recovering from a device reboot replaces the monitor
-        while (_executionMonitorCts != null)
+        while (true)
         {
-            if (finishRebootRecovery && _recoveringFromReboot)
+            Task wait;
+            lock (_executionMonitorLock)
             {
-                await _executionMonitor;
-                continue;
+                if (_executionMonitorCts == null)
+                {
+                    return;
+                }
+                if (finishRebootRecovery && !_rebootRecovery.IsCompleted)
+                {
+                    wait = _rebootRecovery;
+                }
+                else
+                {
+                    _executionMonitorCts.Cancel();
+                    _executionMonitorCts = null;
+                    wait = _executionMonitor;
+                }
             }
-            _executionMonitorCts.Cancel();
-            _executionMonitorCts = null;
-            await _executionMonitor;
+            await wait;
         }
     }
 
     /// <summary>
     /// Resume the execution, wait for the device to stop and complete the step in progress if any
     /// </summary>
-    private async Task MonitorExecution(SourceStepper? stepper, CancellationToken cancellationToken, Task<bool>? resumeExecution = null)
+    private async Task MonitorExecution(SourceStepper? stepper, CancellationToken cancellationToken, Task<bool> resume)
     {
         // Don't wait for it: the library sleeps for 500ms after the device replies, which adds up when stepping
-        var resume = resumeExecution ?? ResumeExecution();
-
         try
         {
             while (_isConnected && _engine != null)
@@ -822,14 +837,19 @@ public class DebugBridgeSession : IDisposable
                     if (stepper != null && !_engine.IsConnectedTonanoCLR)
                     {
                         LogDebug("Lost the device while stepping");
-                        _recoveringFromReboot = true;
+                        var recovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        lock (_executionMonitorLock)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            _rebootRecovery = recovery.Task;
+                        }
                         try
                         {
                             await HandleDeviceRebootDuringDebug(cancellationToken);
                         }
                         finally
                         {
-                            _recoveringFromReboot = false;
+                            recovery.TrySetResult();
                         }
                         return;
                     }
@@ -863,8 +883,7 @@ public class DebugBridgeSession : IDisposable
 
                 if (stepper == null)
                 {
-                    _stoppedThreadId = GetStoppedThread(userHit ?? hits.FirstOrDefault());
-                    RaiseStopped(userHit != null ? "breakpoint" : "pause", userHit);
+                    ReportMonitorStop(hits);
                     return;
                 }
 
@@ -883,6 +902,7 @@ public class DebugBridgeSession : IDisposable
                             return;
                         }
                         resume = ResumeExecution();
+                        _monitorResume = resume;
                         break;
 
                     case StepOutcome.ThreadExited:
@@ -896,6 +916,7 @@ public class DebugBridgeSession : IDisposable
                             return;
                         }
                         resume = ResumeExecution();
+                        _monitorResume = resume;
                         break;
 
                     default:
@@ -903,6 +924,7 @@ public class DebugBridgeSession : IDisposable
                         {
                             LogError("Failed to clear the completed step breakpoint; it will be retried before continuing");
                         }
+
                         _stoppedThreadId = GetStoppedThread(userHit ?? hits.FirstOrDefault());
                         RaiseStopped(userHit != null ? "breakpoint" : "step", userHit);
                         return;
@@ -919,6 +941,18 @@ public class DebugBridgeSession : IDisposable
         {
             LogError($"Error waiting for the device to stop: {ex.Message}");
         }
+    }
+
+    private void ReportMonitorStop(IReadOnlyList<WPCommands.Debugging_Execution_BreakpointDef> hits)
+    {
+        var userHit = hits.FirstOrDefault(hit => hit.m_id > 0);
+        bool entryHit = userHit == null && hits.Any(hit => hit.m_id == -2);
+        if (entryHit && !SetInternalBreakpoint(null))
+        {
+            LogError("Failed to clear the entry breakpoint; it will be retried before continuing");
+        }
+        _stoppedThreadId = GetStoppedThread(userHit ?? hits.FirstOrDefault());
+        RaiseStopped(userHit != null ? "breakpoint" : entryHit ? "entry" : "pause", userHit);
     }
 
     /// <summary>
@@ -3351,7 +3385,6 @@ public class DebugBridgeSession : IDisposable
             if (!_engine.IsConnectedTonanoCLR)
             {
                 LogDebug("Failed to reconnect after unexpected reboot");
-                _stopReported = true;
                 RaiseEvent("stopped", new StoppedEventBody
                 {
                     Reason = "exception",
@@ -3451,7 +3484,6 @@ public class DebugBridgeSession : IDisposable
         catch (Exception ex)
         {
             LogDebug($"Error handling device reboot: {ex.Message}");
-            _stopReported = true;
             RaiseEvent("stopped", new StoppedEventBody
             {
                 Reason = "exception",
@@ -3482,8 +3514,8 @@ public class DebugBridgeSession : IDisposable
             lock (_breakpointLock)
             {
                 _activeBreakpointDefs.Clear();
+                _internalBreakpointDirty |= _internalBreakpointDef != null;
                 _internalBreakpointDef = null;
-                _internalBreakpointDirty = false;
             }
 
             if (_breakpoints.Count == 0)
