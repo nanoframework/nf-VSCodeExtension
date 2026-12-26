@@ -20,6 +20,8 @@ import {
 	NanoBridge,
 	toBridgePath
 } from '../../debugger/bridge/nanoBridge';
+import { NanoDebugSession } from '../../debugger/nanoDebugSession';
+import { NanoRuntime } from '../../debugger/nanoRuntime';
 import { cleanBinFiles, deployContentFiles, deployPreviewAssemblies, deployPreviewProject, Dotnet, getPreviewMetadataTaskPath, getProjectFamily, validateNanoFrameworkBuildTarget } from '../../dotnet';
 import { ExecutionKind, Executor } from '../../executor';
 import { getLatestToolVersion, NanoDebugConfigurationProvider } from '../../extension';
@@ -228,6 +230,59 @@ suite('Extension Test Suite', () => {
 			{ command: 'setBreakpoint', args: { file: 'Program.cs', line: 86, id: 7 } },
 			{ command: 'removeBreakpoint', args: { breakpointId: 7 } }
 		]);
+	});
+
+	test('Reports the device thread that stopped and identifies pending breakpoints', async () => {
+		const session = new NanoDebugSession();
+		const messages: { body: Record<string, unknown> }[] = [];
+		const record = (message: { body?: unknown }) => { messages.push(message as typeof messages[0]); };
+		session.sendEvent = record;
+		session.sendResponse = record;
+		const { _runtime: runtime, setBreakPointsRequest } = session as unknown as {
+			_runtime: { _bridge: NanoBridge },
+			setBreakPointsRequest: (response: object, args: object) => Promise<void>
+		};
+
+		await setBreakPointsRequest.call(session, {}, { source: { path: '/app/Program.cs' }, lines: [12] });
+		const [breakpoint] = messages.pop()?.body.breakpoints as { id: number, verified: boolean }[];
+		assert.strictEqual(breakpoint.verified, false);
+
+		runtime._bridge.emit('breakpointValidated', { id: breakpoint.id, verified: true, line: 13 });
+		assert.deepStrictEqual(messages.pop()?.body.breakpoint, { id: breakpoint.id, verified: true, line: 13 });
+
+		runtime._bridge.emit('stopped', 'step', 7);
+		assert.deepStrictEqual(messages.pop()?.body, { reason: 'step', threadId: 7, allThreadsStopped: true });
+	});
+
+	test('Stops again when the device rejects a step', async () => {
+		const runtime = new NanoRuntime();
+		const requests: number[] = [];
+		Reflect.set(runtime, '_isRunning', true);
+		(runtime as unknown as { _bridge: NanoBridge })._bridge.stepOver = async threadId => { requests.push(threadId); return false; };
+		const stops: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+
+		await runtime.stepOver(7);
+
+		assert.deepStrictEqual(requests, [7]);
+		assert.deepStrictEqual(stops, [['pause', 7]]);
+	});
+
+	test('Does not report a rejected step after the session terminates', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		Reflect.set(runtime, '_isRunning', true);
+		let rejectStep: (result: boolean) => void = () => { throw new Error('Step was not started'); };
+		bridge.stepOver = () => new Promise(resolve => { rejectStep = resolve; });
+		const stops: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+
+		const step = runtime.stepOver(7);
+		bridge.emit('terminated');
+		rejectStep(false);
+		await step;
+
+		assert.deepStrictEqual(stops, []);
 	});
 
 	test('Requests reboot only for standalone deployment, not debug deployment', async () => {

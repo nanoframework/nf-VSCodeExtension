@@ -4,6 +4,7 @@
 using nanoFramework.Tools.Debugger;
 using nanoFramework.Tools.Debugger.WireProtocol;
 using nanoFramework.Tools.DebugBridge.Protocol;
+using nanoFramework.Tools.DebugBridge.Stepping;
 using nanoFramework.Tools.DebugBridge.Symbols;
 using WPCommands = nanoFramework.Tools.Debugger.WireProtocol.Commands;
 
@@ -104,10 +105,18 @@ public class DebugBridgeSession : IDisposable
     private readonly Dictionary<int, BreakpointInfo> _breakpoints = new();
     private readonly List<WPCommands.Debugging_Execution_BreakpointDef> _activeBreakpointDefs = new();
 
+    // The device only has one list of breakpoints: the one the debugger is waiting for (step, entry point, assemblies
+    // loaded), if any, is installed along with the user ones
+    private readonly object _breakpointLock = new();
+    private WPCommands.Debugging_Execution_BreakpointDef? _internalBreakpointDef;
+    private bool _internalBreakpointDirty;
+
     // Current execution state
     private uint[]? _lastThreadList;
     private uint _stoppedThreadId;
-    private CancellationTokenSource? _breakpointPollCts;
+    private CancellationTokenSource? _executionMonitorCts;
+    private Task _executionMonitor = Task.CompletedTask;
+    private bool _stopReported;
 
     /// <summary>
     /// Event raised when a debug event occurs (stopped, thread, output, etc.)
@@ -314,9 +323,7 @@ public class DebugBridgeSession : IDisposable
     {
         try
         {
-            // Cancel any polling task
-            _breakpointPollCts?.Cancel();
-            _breakpointPollCts = null;
+            await StopExecutionMonitor();
             
             if (_engine != null)
             {
@@ -374,67 +381,24 @@ public class DebugBridgeSession : IDisposable
                 LogDebug($"SetBreakpoint: Resolved to line {bpLocation.Line}, IL offset {bpLocation.ILOffset}");
             }
             
-            BreakpointInfo breakpoint;
-            
-            if (bpLocation != null)
+            var bpDef = bpLocation != null ? CreateBreakpointDef(breakpointId, bpLocation) : null;
+            var breakpoint = new BreakpointInfo
             {
-                // Get the assembly Idx from the device (already in shifted format: assembly_index << 16)
-                var assemblyInfo = _assemblyManager.GetDeviceAssembly(bpLocation.AssemblyName);
-                if (assemblyInfo != null)
+                Id = breakpointId,
+                Verified = bpDef != null,
+                Line = bpLocation?.Line ?? line,
+                Source = new SourceInfo { Path = bpLocation?.SourceFile ?? file, Name = Path.GetFileName(file) }
+            };
+
+            if (bpDef != null)
+            {
+                lock (_breakpointLock)
                 {
-                    bpLocation.AssemblyIdx = (uint)assemblyInfo.DeviceIndex;
-                    LogDebug($"Assembly '{bpLocation.AssemblyName}' has device Idx 0x{bpLocation.AssemblyIdx:X8}");
+                    _activeBreakpointDefs.Add(bpDef);
                 }
-                else
-                {
-                    // Try to find by assembly name without extension
-                    var assemblyNameNoExt = Path.GetFileNameWithoutExtension(bpLocation.AssemblyName);
-                    assemblyInfo = _assemblyManager.GetDeviceAssembly(assemblyNameNoExt);
-                    if (assemblyInfo != null)
-                    {
-                        bpLocation.AssemblyIdx = (uint)assemblyInfo.DeviceIndex;
-                        LogDebug($"Assembly '{assemblyNameNoExt}' has device Idx 0x{bpLocation.AssemblyIdx:X8}");
-                    }
-                    else
-                    {
-                        LogDebug($"WARNING: Could not find device Idx for assembly '{bpLocation.AssemblyName}'");
-                        // Default to 0x10000 which is assembly index 1 (typical user assembly)
-                        bpLocation.AssemblyIdx = 0x10000;
-                    }
-                }
-                
-                // Symbols found - create a verified breakpoint
-                LogDebug($"Symbol resolved: assembly={bpLocation.AssemblyName}, pdbxToken=0x{bpLocation.MethodToken:X8}, deviceIndex=0x{bpLocation.DeviceMethodIndex:X8}, IL={bpLocation.ILOffset}");
-                
-                breakpoint = new BreakpointInfo
-                {
-                    Id = breakpointId,
-                    Verified = true,
-                    Line = bpLocation.Line,
-                    Source = new SourceInfo { Path = bpLocation.SourceFile ?? file, Name = Path.GetFileName(file) }
-                };
-                
-                // Create the breakpoint definition for the device
-                // Use DeviceMethodIndex which combines assembly index with method row
-                var bpDef = new WPCommands.Debugging_Execution_BreakpointDef
-                {
-                    m_id = (short)breakpointId,
-                    m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-                    m_md = bpLocation.DeviceMethodIndex,  // Use device method index, not pdbx token
-                    m_IP = bpLocation.ILOffset,
-                    m_pid = WPCommands.Debugging_Execution_BreakpointDef.c_PID_ANY,
-                    m_depth = 0
-                };
-                _activeBreakpointDefs.Add(bpDef);
-                
-                LogDebug($"Setting breakpoint on device: id={breakpointId}, md=0x{bpDef.m_md:X8}, IP={bpDef.m_IP}, flags=0x{bpDef.m_flags:X4}");
-                LogDebug($"Total active breakpoints: {_activeBreakpointDefs.Count}");
-                
-                // Set breakpoints on the device
-                bool success = _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                LogDebug($"SetBreakpoints returned: {success}");
-                
-                if (!success)
+
+                LogDebug($"Setting breakpoint on device: id={breakpointId}, md=0x{bpDef.m_md:X8}, IP={bpDef.m_IP}");
+                if (!InstallBreakpoints())
                 {
                     LogDebug("Warning: Failed to set breakpoint on device");
                     breakpoint.Verified = false;
@@ -443,17 +407,10 @@ public class DebugBridgeSession : IDisposable
             }
             else
             {
-                // No symbols - create an unverified breakpoint (pending)
-                LogDebug("No symbols found for source location, breakpoint pending");
-                
-                breakpoint = new BreakpointInfo
-                {
-                    Id = breakpointId,
-                    Verified = false,
-                    Line = line,
-                    Source = new SourceInfo { Path = file, Name = Path.GetFileName(file) },
-                    Message = "Breakpoint pending - symbols not loaded"
-                };
+                breakpoint.Message = bpLocation == null
+                    ? "Breakpoint pending - symbols not loaded"
+                    : "Breakpoint pending - assembly not loaded on the device";
+                LogDebug(breakpoint.Message);
             }
             
             _breakpoints[breakpointId] = breakpoint;
@@ -492,19 +449,11 @@ public class DebugBridgeSession : IDisposable
             
             if (_breakpoints.Remove(breakpointId))
             {
-                // Remove from active breakpoint definitions
-                _activeBreakpointDefs.RemoveAll(bp => bp.m_id == breakpointId);
-                
-                // Update breakpoints on device (send empty array if none left, or updated list)
-                if (_activeBreakpointDefs.Count > 0)
+                lock (_breakpointLock)
                 {
-                    _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
+                    _activeBreakpointDefs.RemoveAll(bp => bp.m_id == breakpointId);
                 }
-                else
-                {
-                    // Clear all breakpoints
-                    _engine.SetBreakpoints(Array.Empty<WPCommands.Debugging_Execution_BreakpointDef>());
-                }
+                InstallBreakpoints();
                 
                 await Task.CompletedTask;
                 return true;
@@ -520,6 +469,132 @@ public class DebugBridgeSession : IDisposable
     }
 
     /// <summary>
+    /// Create the device breakpoint for a source location.
+    /// </summary>
+    /// <returns>The breakpoint, or null if the assembly isn't (yet) known to be loaded on the device</returns>
+    private WPCommands.Debugging_Execution_BreakpointDef? CreateBreakpointDef(int id, BreakpointLocation location)
+    {
+        var assemblyIndex = _assemblyManager.GetAssemblyIndex(location.AssemblyName);
+        if (assemblyIndex == null)
+        {
+            return null;
+        }
+
+        location.AssemblyIdx = assemblyIndex.Value;
+        return new WPCommands.Debugging_Execution_BreakpointDef
+        {
+            m_id = (short)id,
+            m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
+            m_md = location.DeviceMethodIndex,
+            m_IP = location.ILOffset,
+            m_pid = WPCommands.Debugging_Execution_BreakpointDef.c_PID_ANY,
+            m_depth = 0
+        };
+    }
+
+    /// <summary>
+    /// Install the user breakpoints, and the one the debugger is waiting for if any, on the device.
+    /// </summary>
+    private bool InstallBreakpoints()
+    {
+        lock (_breakpointLock)
+        {
+            var definitions = _activeBreakpointDefs.ToList();
+            if (_internalBreakpointDef != null)
+            {
+                definitions.Add(_internalBreakpointDef);
+            }
+            bool installed = _engine?.SetBreakpoints(definitions.ToArray()) ?? false;
+            if (installed)
+            {
+                _internalBreakpointDirty = false;
+            }
+            return installed;
+        }
+    }
+
+    private bool SetInternalBreakpoint(WPCommands.Debugging_Execution_BreakpointDef? definition)
+    {
+        lock (_breakpointLock)
+        {
+            if (definition == null && _internalBreakpointDef == null && !_internalBreakpointDirty)
+            {
+                return true;
+            }
+            _internalBreakpointDef = definition;
+            _internalBreakpointDirty = true;
+            return InstallBreakpoints();
+        }
+    }
+
+    /// <summary>
+    /// Check if the device is stopped. All the bits are set in Unknown, which is returned when the device doesn't reply.
+    /// </summary>
+    private static bool IsStopped(WPCommands.DebuggingExecutionChangeConditions.State state)
+        => state != WPCommands.DebuggingExecutionChangeConditions.State.Unknown
+            && (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
+
+    /// <summary>
+    /// Get all the breakpoints hit. The device queues them and several can be hit at the same place, any left in the
+    /// queue would be reported as the reason of the next stop.
+    /// </summary>
+    private List<WPCommands.Debugging_Execution_BreakpointDef> DequeueBreakpointHits()
+    {
+        var hits = new List<WPCommands.Debugging_Execution_BreakpointDef>();
+
+        // The queue of the device is smaller than this
+        for (int i = 0; i < 16; i++)
+        {
+            var hit = _engine?.GetBreakpointStatus();
+            if (hit == null || hit.m_flags == 0)
+            {
+                break;
+            }
+
+            LogDebug($"Breakpoint hit: id={hit.m_id}, flags=0x{hit.m_flags:X4}, pid={hit.m_pid}, md=0x{hit.m_md:X8}, IP=0x{hit.m_IP:X4}, depth={hit.m_depth}");
+            hits.Add(hit);
+
+            if ((hit.m_flags & WPCommands.Debugging_Execution_BreakpointDef.c_LAST_BREAKPOINT) != 0)
+            {
+                break;
+            }
+        }
+
+        return hits;
+    }
+
+    /// <summary>
+    /// Get the thread to report as stopped: the one that hit the breakpoint or, without one, preferably the last one
+    /// the user was looking at.
+    /// </summary>
+    private uint GetStoppedThread(WPCommands.Debugging_Execution_BreakpointDef? hit)
+    {
+        if (hit != null)
+        {
+            return hit.m_pid;
+        }
+
+        _lastThreadList = _engine?.GetThreadList();
+        var threads = _lastThreadList ?? [];
+        return threads.Contains(_stoppedThreadId) ? _stoppedThreadId : threads.FirstOrDefault(1u);
+    }
+
+    private IReadOnlyList<StepFrame> GetFrames(uint pid)
+        => _engine?.GetThreadStack(pid)?.m_data?.Select(call => new StepFrame(call.m_md, call.m_IP)).ToArray() ?? [];
+
+    private void RaiseStopped(string reason, WPCommands.Debugging_Execution_BreakpointDef? userBreakpoint = null)
+    {
+        _stopReported = true;
+        RaiseEvent("stopped", new StoppedEventBody
+        {
+            Reason = reason,
+            ThreadId = (int)_stoppedThreadId,
+            AllThreadsStopped = true,
+            HitBreakpointIds = userBreakpoint != null ? new[] { (int)userBreakpoint.m_id } : null
+        });
+    }
+
+    /// <summary>
     /// Continue execution
     /// </summary>
     public async Task<bool> Continue(int threadId)
@@ -532,143 +607,30 @@ public class DebugBridgeSession : IDisposable
         try
         {
             LogDebug($"Continuing execution (thread {threadId})");
-            
-            // Cancel any existing polling task
-            _breakpointPollCts?.Cancel();
-            _breakpointPollCts = new CancellationTokenSource();
-            
-            // Resume execution using Wire Protocol
-            bool success = _engine.ResumeExecution();
-            
-            if (success)
+            await StopExecutionMonitor();
+            if (!SetInternalBreakpoint(null))
             {
-                LogDebug("Execution resumed");
-                
-                // Start background task to poll for breakpoint hits
-                _ = PollForBreakpointHitAsync(_breakpointPollCts.Token);
+                LogError("Failed to clear the internal breakpoint on the device");
+                return false;
             }
-            else
+
+            bool resumed = await ResumeExecution();
+            if (!resumed && IsStopped(_engine.GetExecutionMode()))
             {
-                LogDebug("Failed to resume execution");
+                LogError("Failed to resume execution");
+                return false;
             }
-            
-            await Task.CompletedTask;
-            return success;
+            if (!resumed)
+            {
+                LogError("Resume was not confirmed; continuing to monitor the device");
+            }
+            ResumeAndMonitor(resumeExecution: Task.FromResult(resumed));
+            return true;
         }
         catch (Exception ex)
         {
             LogInfo($"Continue error: {ex.Message}");
             return false;
-        }
-    }
-    
-    /// <summary>
-    /// Poll for breakpoint hits in the background
-    /// </summary>
-    private async Task PollForBreakpointHitAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            // Give the device a moment to process the resume command
-            await Task.Delay(100, cancellationToken);
-            
-            // Check if we're still stopped - might have hit a breakpoint immediately
-            var initialState = _engine.GetExecutionMode();
-            LogDebug($"Initial state after resume: {initialState}");
-            
-            // If still stopped, check if there's a breakpoint hit
-            if (((uint)initialState & 0x80000000) != 0)
-            {
-                LogDebug("Device still stopped after resume - checking for breakpoint hit");
-                
-                var bpStatus = _engine.GetBreakpointStatus();
-                if (bpStatus != null && bpStatus.m_id > 0)
-                {
-                    LogDebug($"Immediate breakpoint hit: id={bpStatus.m_id}, md=0x{bpStatus.m_md:X8}, IP=0x{bpStatus.m_IP:X4}");
-                    
-                    _lastThreadList = _engine.GetThreadList();
-                    if (_lastThreadList != null && _lastThreadList.Length > 0)
-                    {
-                        _stoppedThreadId = _lastThreadList[0];
-                    }
-                    
-                    RaiseEvent("stopped", new StoppedEventBody
-                    {
-                        Reason = "breakpoint",
-                        ThreadId = (int)_stoppedThreadId,
-                        AllThreadsStopped = true,
-                        HitBreakpointIds = new[] { (int)bpStatus.m_id }
-                    });
-                    return;
-                }
-            }
-            
-            // Poll for when execution stops (breakpoint hit)
-            LogDebug("Polling for breakpoint hit...");
-            
-            while (!cancellationToken.IsCancellationRequested && _isConnected && _engine != null)
-            {
-                await Task.Delay(50, cancellationToken);
-                
-                // Check execution state
-                var state = _engine.GetExecutionMode();
-                
-                // State.Stopped = 0x80000000
-                if (((uint)state & 0x80000000) != 0)
-                {
-                    LogDebug($"Device stopped (state={state}) - checking breakpoint status");
-                    
-                    // Check what caused the stop
-                    var bpStatus = _engine.GetBreakpointStatus();
-                    
-                    if (bpStatus != null)
-                    {
-                        LogDebug($"Breakpoint hit: id={bpStatus.m_id}, md=0x{bpStatus.m_md:X8}, IP=0x{bpStatus.m_IP:X4}");
-                        
-                        // Get thread list to find the stopped thread
-                        _lastThreadList = _engine.GetThreadList();
-                        if (_lastThreadList != null && _lastThreadList.Length > 0)
-                        {
-                            _stoppedThreadId = _lastThreadList[0];
-                        }
-                        
-                        // Notify VS Code that we hit a breakpoint
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = bpStatus.m_id > 0 ? "breakpoint" : "step",
-                            ThreadId = (int)_stoppedThreadId,
-                            AllThreadsStopped = true,
-                            HitBreakpointIds = bpStatus.m_id > 0 ? new[] { (int)bpStatus.m_id } : null
-                        });
-                    }
-                    else
-                    {
-                        // Stopped but no breakpoint - likely paused
-                        _lastThreadList = _engine.GetThreadList();
-                        if (_lastThreadList != null && _lastThreadList.Length > 0)
-                        {
-                            _stoppedThreadId = _lastThreadList[0];
-                        }
-                        
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "pause",
-                            ThreadId = (int)_stoppedThreadId,
-                            AllThreadsStopped = true
-                        });
-                    }
-                    
-                    break; // Stop polling
-                }
-            }
-        }
-        catch (TaskCanceledException)
-        {
-            // Expected when cancellation is requested
-        }
-        catch (Exception ex)
-        {
-            LogInfo($"Breakpoint poll error: {ex.Message}");
         }
     }
 
@@ -685,36 +647,32 @@ public class DebugBridgeSession : IDisposable
         try
         {
             LogDebug($"Pausing execution (thread {threadId})");
-            
-            // Cancel polling task
-            _breakpointPollCts?.Cancel();
-            
-            // Pause execution using Wire Protocol
-            bool success = _engine.PauseExecution();
-            
-            if (success)
+            await StopExecutionMonitor();
+
+            if (_stopReported)
             {
-                LogDebug("Execution paused");
-                
-                // Get thread list to find stopped thread
-                _lastThreadList = _engine.GetThreadList();
-                _stoppedThreadId = threadId > 0 ? (uint)threadId : (_lastThreadList?.FirstOrDefault() ?? 1u);
-                
-                // Notify that execution stopped
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "pause",
-                    ThreadId = (int)_stoppedThreadId,
-                    AllThreadsStopped = true
-                });
+                // It stopped by itself in the meantime
+                return true;
             }
-            else
+
+            if (!_engine.PauseExecution())
             {
-                LogDebug("Failed to pause execution");
+                LogError("Failed to pause execution");
+                ResumeAndMonitor();
+                return false;
             }
-            
-            await Task.CompletedTask;
-            return success;
+
+            // Abandon the step in progress, if any
+            SetInternalBreakpoint(null);
+            DequeueBreakpointHits();
+
+            if (threadId > 0)
+            {
+                _stoppedThreadId = (uint)threadId;
+            }
+            _stoppedThreadId = GetStoppedThread(null);
+            RaiseStopped("pause");
+            return true;
         }
         catch (Exception ex)
         {
@@ -724,10 +682,25 @@ public class DebugBridgeSession : IDisposable
     }
 
     /// <summary>
-    /// Step over (next line) - Uses device-level stepping like VS extension
-    /// The device handles stepping using the c_STEP_OVER flag with stack depth tracking.
+    /// Step to the next statement, running the methods called by the current one
     /// </summary>
-    public async Task<bool> StepOver(int threadId)
+    public Task<bool> StepOver(int threadId) => Step(threadId, StepKind.Over);
+
+    /// <summary>
+    /// Step to the next statement, entering the methods with source called by the current one
+    /// </summary>
+    public Task<bool> StepIn(int threadId) => Step(threadId, StepKind.In);
+
+    /// <summary>
+    /// Run until the current method returns
+    /// </summary>
+    public Task<bool> StepOut(int threadId) => Step(threadId, StepKind.Out);
+
+    /// <summary>
+    /// Start a step. It completes in the background, there is no limit to the time a statement can take, and is
+    /// reported with a "stopped" event.
+    /// </summary>
+    private async Task<bool> Step(int threadId, StepKind kind)
     {
         if (!_isConnected || _engine == null)
         {
@@ -736,1557 +709,182 @@ public class DebugBridgeSession : IDisposable
 
         try
         {
-            LogDebug($"Step over (thread {threadId})");
-            
-            // Get current stack frame
+            await StopExecutionMonitor();
+
             uint pid = threadId > 0 ? (uint)threadId : _stoppedThreadId;
-            var stack = _engine.GetThreadStack(pid);
-            
-            if (stack == null || stack.m_data == null || stack.m_data.Length == 0)
+            var frames = GetFrames(pid);
+            if (frames.Count == 0)
             {
-                LogDebug("Could not get thread stack for stepping");
+                LogError($"Cannot step: thread {pid} has no stack frames");
                 return false;
             }
 
-            // Find the first frame with source location (user code)
-            // Use TryGetSourceLocationForFrame which works with both pdbx files and Portable PDBs
-            WPCommands.Debugging_Thread_Stack.Reply.Call? userFrame = null;
-            string? assemblyName = null;
-            int userFrameDepth = -1;
-            SourceLocation? currentLocation = null;
-            
-            for (int i = 0; i < stack.m_data.Length; i++)
+            var stepper = new SourceStepper(pid, kind, frames, GetStatementForFrame);
+            LogDebug($"Step {kind} (thread {pid}): depth={stepper.Definition.m_depth}, IL range=[0x{stepper.Definition.m_IPStart:X4}, 0x{stepper.Definition.m_IPEnd:X4})");
+
+            if (!SetInternalBreakpoint(stepper.Definition))
             {
-                var frame = stack.m_data[i];
-                var methodName = _engine.GetMethodName(frame.m_md, true);
-                var (location, asmName) = TryGetSourceLocationForFrame(frame.m_md, frame.m_IP);
-                bool hasSource = location != null;
-                
-                LogDebug($"Frame {i}: md=0x{frame.m_md:X8}, IP=0x{frame.m_IP:X4}, method={methodName}, hasSource={hasSource}");
-                
-                if (hasSource && location != null && asmName != null)
-                {
-                    userFrame = frame;
-                    assemblyName = asmName;
-                    userFrameDepth = i;
-                    currentLocation = location;
-                    break;
-                }
+                SetInternalBreakpoint(null);
+                LogError("Failed to start the step on the device");
+                return false;
             }
-            
-            if (userFrame == null || assemblyName == null)
+
+            bool resumed = await ResumeExecution();
+            if (!resumed && IsStopped(_engine.GetExecutionMode()))
             {
-                // No user code found, just resume with a simple step
-                LogDebug("No frame with source found, using simple step");
-                return await PerformDeviceStepOver(pid, stack.m_data[0], 0);
+                SetInternalBreakpoint(null);
+                LogError("Failed to start step execution");
+                return false;
             }
-            
-            LogDebug($"User frame at depth {userFrameDepth}: md=0x{userFrame.m_md:X8}, IP=0x{userFrame.m_IP:X4}");
-            
-            // Log current source line info
-            if (currentLocation != null)
+
+            if (!resumed)
             {
-                LogDebug($"Current location: {Path.GetFileName(currentLocation.SourceFile)}:{currentLocation.Line}");
+                LogError("Step resume was not confirmed; continuing to monitor the device");
             }
-            
-            // Use device-level stepping with c_STEP_OVER flag
-            // The device will step over function calls and stop at next IL instruction
-            // We track stack depth to ensure we stop at the right level
-            return await PerformDeviceStepOver(pid, userFrame, (uint)userFrameDepth);
+            ResumeAndMonitor(stepper, Task.FromResult(resumed));
+            return true;
         }
         catch (Exception ex)
         {
-            LogInfo($"StepOver error: {ex.Message}");
+            LogError($"Step error: {ex.Message}");
             return false;
         }
     }
-    
+
     /// <summary>
-    /// Perform device-level step over using c_STEP_OVER flag.
-    /// The device does IL-level stepping, so we loop until we reach a different source line.
+    /// Resume the execution and wait in the background for the device to stop
     /// </summary>
-    private async Task<bool> PerformDeviceStepOver(uint pid, 
-        WPCommands.Debugging_Thread_Stack.Reply.Call currentFrame, uint frameDepth)
+    private void ResumeAndMonitor(SourceStepper? stepper = null, Task<bool>? resumeExecution = null)
     {
-        LogDebug($"Device step over: pid={pid}, depth={frameDepth}, md=0x{currentFrame.m_md:X8}, IP=0x{currentFrame.m_IP:X4}");
-        
-        // Get the current source line - we'll step to the next different line
-        var (startLocation, _) = TryGetSourceLocationForFrame(currentFrame.m_md, currentFrame.m_IP);
-        int startLine = startLocation?.Line ?? -1;
-        string? startFile = startLocation?.SourceFile;
-        
-        LogDebug($"Starting step from line {startLine} in {Path.GetFileName(startFile ?? "unknown")}");
-        
-        // Use IL-based stepping with proper step-over flags
-        return await PerformNativeStepOver(pid, currentFrame, frameDepth, startLine, startFile);
+        _executionMonitorCts?.Cancel();
+        _executionMonitorCts = new CancellationTokenSource();
+        _stopReported = false;
+        var token = _executionMonitorCts.Token;
+        _executionMonitor = Task.Run(() => MonitorExecution(stepper, token, resumeExecution));
     }
-    
-    /// <summary>
-    /// Step over using a breakpoint at the next source line.
-    /// This approach sets a temporary breakpoint at the next sequence point
-    /// and continues execution, which is more reliable for loops.
-    /// </summary>
-    private async Task<bool> PerformNativeStepOver(uint pid, 
-        WPCommands.Debugging_Thread_Stack.Reply.Call currentFrame, uint frameDepth,
-        int startLine, string? startFile)
+
+    private Task<bool> ResumeExecution()
     {
-        LogDebug($"Native step over starting from line {startLine} in {Path.GetFileName(startFile ?? "unknown")}");
-        
-        uint originalDepth = frameDepth;
-        
-        // Get the IL range for the current source line
-        var ilRange = GetILRangeForCurrentIP(currentFrame.m_md, currentFrame.m_IP);
-        uint rangeStart = ilRange?.startOffset ?? 0;
-        uint rangeEnd = ilRange?.endOffset ?? 0;
-        
-        // Handle case where there's no next sequence point (uint.MaxValue)
-        // This can mean: 1) last line before return, or 2) unconditional branch (like while loop end)
-        // For case 2 (while loop), we should NOT step-out - we should do a simple step
-        // which will follow the branch back to the loop body
-        if (rangeEnd == uint.MaxValue || rangeEnd > 0xFFFF)
-        {
-            // Only use step-out if we're at a real method end (depth > 0 means we can step out)
-            // For depth 0 (Main), just use a small step range - the branch will execute
-            if (frameDepth > 0)
-            {
-                LogDebug($"Last line in method at depth {frameDepth} - using step-out approach");
-                return await PerformStepOut(pid, currentFrame, frameDepth);
-            }
-            else
-            {
-                // At depth 0, this is likely a while loop branch - do a simple step
-                LogDebug($"No next sequence point at depth 0 - doing simple step (likely while loop)");
-                rangeEnd = currentFrame.m_IP + 4; // Small range to step past current instruction
-            }
-        }
-        
-        if (rangeEnd == 0)
-        {
-            LogDebug($"No IL range found - falling back to device step");
-            rangeEnd = currentFrame.m_IP + 1;
-        }
-        else
-        {
-            LogDebug($"IL range for step: [0x{rangeStart:X4}, 0x{rangeEnd:X4})");
-        }
-        
-        try
-        {
-            // Verify connection
-            if (!_engine.IsConnectedTonanoCLR)
-            {
-                LogDebug("Device not connected");
-                await HandleDeviceRebootDuringDebug();
-                return true;
-            }
-            
-            // Get current stack to verify state
-            var stack = _engine.GetThreadStack(pid);
-            if (stack == null || stack.m_data == null || stack.m_data.Length == 0)
-            {
-                LogDebug("Lost thread stack");
-                await HandleDeviceRebootDuringDebug();
-                return true;
-            }
-            
-            var frame = stack.m_data[0];
-            uint currentDepth = (uint)stack.m_data.Length - 1;
-            
-            LogDebug($"Setting step: IL=0x{frame.m_IP:X4}, md=0x{frame.m_md:X8}, depth={currentDepth}");
-            
-            // Check if there's already a user breakpoint at the next line's IL offset
-            // If so, we don't need to set a step breakpoint - just continue and let the user BP catch it
-            var existingBp = _activeBreakpointDefs.FirstOrDefault(bp => 
-                bp.m_IP == rangeEnd && bp.m_md == frame.m_md);
-            
-            if (existingBp != null)
-            {
-                LogDebug($"User breakpoint already exists at IL=0x{rangeEnd:X4} - just resuming without BP changes");
-                
-                // Don't manipulate breakpoints at all - just delay and resume
-                // The existing user breakpoint on the device will stop execution
-                await Task.Delay(250);
-                
-                LogDebug("Resuming execution (existing BP will catch)...");
-                _engine.ResumeExecution();
-            }
-            else
-            {
-                // Use a simple HARD breakpoint at the next IL offset
-                // This is more reliable than STEP flags on some embedded devices
-                var stepBp = new WPCommands.Debugging_Execution_BreakpointDef
-                {
-                    m_id = -1,  // Temporary step breakpoint
-                    m_flags = (ushort)WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-                    m_pid = 0,  // All threads
-                    m_depth = 0,
-                    m_md = frame.m_md,
-                    m_IP = rangeEnd  // Set BP at start of next source line
-                };
-                
-                LogDebug($"Setting HARD breakpoint at next line: IL=0x{rangeEnd:X4}");
-                
-                // Combine step breakpoint with user breakpoints
-                var allBps = new List<WPCommands.Debugging_Execution_BreakpointDef>();
-                allBps.Add(stepBp);
-                allBps.AddRange(_activeBreakpointDefs);
-                
-                var setResult = _engine.SetBreakpoints(allBps.ToArray());
-                LogDebug($"SetBreakpoints returned: {setResult} ({allBps.Count} total BPs)");
-                
-                // Delay before resuming
-                await Task.Delay(100);
-                
-                // Resume execution
-                LogDebug("Resuming execution...");
-                _engine.ResumeExecution();
-            }
-            
-            // Wait for device to stop
-            bool stopped = false;
-            bool deviceMayHaveRebooted = false;
-            for (int waitCount = 0; waitCount < 300; waitCount++) // 30 seconds max
-            {
-                await Task.Delay(100);
-                
-                if (!_engine.IsConnectedTonanoCLR)
-                {
-                    LogDebug("Device disconnected during step");
-                    deviceMayHaveRebooted = true;
-                    break;
-                }
-                
-                try
-                {
-                    var state = _engine.GetExecutionMode();
-                    if ((state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0)
-                    {
-                        stopped = true;
-                        LogDebug($"Device stopped after {(waitCount + 1) * 100}ms");
-                        break;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    LogDebug($"Error getting execution mode (attempt {waitCount}): {ex.Message}");
-                    // Communication error might indicate device reset
-                    if (waitCount > 5)
-                    {
-                        deviceMayHaveRebooted = true;
-                        break;
-                    }
-                }
-            }
-            
-            // If device may have rebooted, handle that first
-            if (deviceMayHaveRebooted)
-            {
-                LogDebug("Device may have rebooted during step");
-                try { _engine.SetBreakpoints(_activeBreakpointDefs.ToArray()); } catch { }
-                await HandleDeviceRebootDuringDebug();
-                return true;
-            }
-            
-            // Restore user breakpoints
-            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-            
-            if (!stopped)
-            {
-                LogDebug("Step timeout - pausing execution");
-                try { _engine.PauseExecution(); } catch { }
-                await Task.Delay(200);
-            }
-            
-            // Get current position after step
-            // First, check if the original thread still exists
-            var newStack = _engine.GetThreadStack(pid);
-            if (newStack == null || newStack.m_data == null || newStack.m_data.Length == 0)
-            {
-                // Thread stack not available with original PID - check if device rebooted
-                LogDebug($"Lost thread stack for pid={pid} after step - checking for other threads...");
-                
-                // Get current thread list to see if threads changed
-                var currentThreads = _engine.GetThreadList();
-                if (currentThreads != null && currentThreads.Length > 0)
-                {
-                    // Threads exist but our PID is gone - device likely rebooted
-                    LogDebug($"Found {currentThreads.Length} thread(s): [{string.Join(", ", currentThreads)}]");
-                    
-                    // Try to get stack from first available thread
-                    var newPid = currentThreads[0];
-                    newStack = _engine.GetThreadStack(newPid);
-                    
-                    if (newStack != null && newStack.m_data != null && newStack.m_data.Length > 0)
-                    {
-                        LogDebug($"Got stack from thread {newPid}, updating stopped thread");
-                        _stoppedThreadId = newPid;
-                        pid = newPid;
-                        // Continue with this new stack
-                    }
-                    else
-                    {
-                        // Still can't get a stack - handle as reboot
-                        LogDebug("Still no stack available from any thread");
-                        await HandleDeviceRebootDuringDebug();
-                        return true;
-                    }
-                }
-                else
-                {
-                    LogDebug("No threads available - device likely rebooted");
-                    await HandleDeviceRebootDuringDebug();
-                    return true;
-                }
-            }
-            
-            var newFrame = newStack.m_data[0];
-            uint newDepth = (uint)newStack.m_data.Length - 1;
-            
-            // Get new source location
-            var (newLocation, _) = TryGetSourceLocationForFrame(newFrame.m_md, newFrame.m_IP);
-            int newLine = newLocation?.Line ?? -1;
-            
-            LogDebug($"After step: at line {newLine}, IL=0x{newFrame.m_IP:X4}, depth={newDepth}");
-            
-            // Check if we stepped out
-            if (newDepth < originalDepth)
-            {
-                LogDebug($"Stepped out (depth {originalDepth} -> {newDepth})");
-            }
-            
-            // Check for user breakpoint hit
-            var userBp = _activeBreakpointDefs.FirstOrDefault(bp => 
-                bp.m_IP == newFrame.m_IP && bp.m_md == newFrame.m_md);
-            
-            if (userBp != null)
-            {
-                LogDebug($"Hit user breakpoint {userBp.m_id}");
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "breakpoint",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true,
-                    HitBreakpointIds = new[] { (int)userBp.m_id }
-                });
-                return true;
-            }
-            
-            // Restore user breakpoints before reporting step complete
-            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-            
-            // Report step complete
-            RaiseEvent("stopped", new StoppedEventBody
-            {
-                Reason = "step",
-                ThreadId = (int)pid,
-                AllThreadsStopped = true
-            });
-            return true;
-        }
-        catch (Exception ex)
-        {
-            LogDebug($"Exception during step: {ex.Message}");
-            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-            if (!_engine.IsConnectedTonanoCLR)
-            {
-                await HandleDeviceRebootDuringDebug();
-                return true;
-            }
-            RaiseEvent("stopped", new StoppedEventBody
-            {
-                Reason = "step",
-                ThreadId = (int)pid,
-                AllThreadsStopped = true
-            });
-            return true;
-        }
-    }
-    
-    /// <summary>
-    /// Perform a step-out operation (for last line in method)
-    /// </summary>
-    private async Task<bool> PerformStepOut(uint pid, 
-        WPCommands.Debugging_Thread_Stack.Reply.Call currentFrame, uint frameDepth)
-    {
-        LogDebug($"Performing step-out from depth {frameDepth}");
-        
-        ushort stepOutFlags = (ushort)(
-            WPCommands.Debugging_Execution_BreakpointDef.c_STEP_OUT |
-            WPCommands.Debugging_Execution_BreakpointDef.c_EXCEPTION_CAUGHT |
-            WPCommands.Debugging_Execution_BreakpointDef.c_THREAD_TERMINATED);
-        
-        try
-        {
-            var stepBp = new WPCommands.Debugging_Execution_BreakpointDef
-            {
-                m_id = -1,
-                m_flags = stepOutFlags,
-                m_pid = pid,
-                m_depth = frameDepth,
-                m_md = currentFrame.m_md,
-                m_IP = currentFrame.m_IP,
-                m_IPStart = 0,
-                m_IPEnd = 0
-            };
-            
-            _engine.SetBreakpoints(new[] { stepBp });
-            _engine.ResumeExecution();
-            
-            // Wait for device to stop
-            bool stopped = false;
-            for (int waitCount = 0; waitCount < 300; waitCount++)
-            {
-                await Task.Delay(100);
-                
-                if (!_engine.IsConnectedTonanoCLR)
-                {
-                    LogDebug("Device disconnected during step-out");
-                    _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                    await HandleDeviceRebootDuringDebug();
-                    return true;
-                }
-                
-                var state = _engine.GetExecutionMode();
-                if ((state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0)
-                {
-                    stopped = true;
-                    LogDebug($"Device stopped after {(waitCount + 1) * 100}ms");
-                    break;
-                }
-            }
-            
-            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-            
-            if (!stopped)
-            {
-                LogDebug("Step-out timeout");
-                try { _engine.PauseExecution(); } catch { }
-                await Task.Delay(200);
-            }
-            
-            RaiseEvent("stopped", new StoppedEventBody
-            {
-                Reason = "step",
-                ThreadId = (int)pid,
-                AllThreadsStopped = true
-            });
-            return true;
-        }
-        catch (Exception ex)
-        {
-            LogDebug($"Exception during step-out: {ex.Message}");
-            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-            RaiseEvent("stopped", new StoppedEventBody
-            {
-                Reason = "step",
-                ThreadId = (int)pid,
-                AllThreadsStopped = true
-            });
-            return true;
-        }
-    }
-    
-    /// <summary>
-    /// Get the IL offset range that contains the current IL offset.
-    /// Returns the range from current sequence point to the next sequence point.
-    /// NOTE: Both input (currentIP) and output are in nanoFramework IL offsets.
-    /// </summary>
-    private (uint startOffset, uint endOffset)? GetILRangeForCurrentIP(uint methodToken, uint currentIP)
-    {
-        try
-        {
-            // Get the assembly info from the methodToken
-            uint assemblyIndex = (methodToken >> 16) & 0xFFFF;
-            var assemblyInfo = _assemblyManager.GetAssemblyByDeviceIndex((int)assemblyIndex);
-            
-            if (assemblyInfo == null)
-            {
-                LogDebug($"GetILRangeForCurrentIP: Assembly not found for index {assemblyIndex}");
-                return null;
-            }
-            
-            // Use the SymbolResolver's method which properly handles CLR <-> nanoFramework IL conversion
-            var result = _symbolResolver.GetILRangeForStepOver(assemblyInfo.Name ?? "", methodToken, currentIP);
-            
-            if (result != null)
-            {
-                LogDebug($"GetILRangeForCurrentIP: Found range [0x{result.Value.startNanoIL:X4}, 0x{result.Value.endNanoIL:X4})");
-                return (result.Value.startNanoIL, result.Value.endNanoIL);
-            }
-            
-            LogDebug($"GetILRangeForCurrentIP: Could not find range for IP 0x{currentIP:X4}");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            LogDebug($"GetILRangeForCurrentIP exception: {ex.Message}");
-            return null;
-        }
-    }
-    
-    /// <summary>
-    /// IL-based step over using device's native step mechanism.
-    /// NOTE: This method is kept for reference but currently not used because
-    /// IL stepping can cause device crashes on some nanoFramework devices.
-    /// </summary>
-    private async Task<bool> PerformILBasedStepOver(uint pid, 
-        WPCommands.Debugging_Thread_Stack.Reply.Call currentFrame, uint frameDepth,
-        int startLine, string? startFile)
-    {
-        LogDebug($"IL-based step starting from line {startLine} in {Path.GetFileName(startFile ?? "unknown")}");
-        
-        // Give device time to stabilize before starting step operations
-        await Task.Delay(100);
-        
-        // Verify connection before starting
-        if (!_engine.IsConnectedTonanoCLR)
-        {
-            LogDebug("Device not connected before step - handling reboot");
-            await HandleDeviceRebootDuringDebug();
-            return true;
-        }
-        
-        // Create step breakpoint using VS extension approach
-        ushort stepFlags = (ushort)(
-            WPCommands.Debugging_Execution_BreakpointDef.c_STEP_OVER |
-            WPCommands.Debugging_Execution_BreakpointDef.c_STEP_OUT |
-            WPCommands.Debugging_Execution_BreakpointDef.c_EXCEPTION_CAUGHT |
-            WPCommands.Debugging_Execution_BreakpointDef.c_THREAD_TERMINATED);
-        
-        // Loop until we reach a different source line (source-level stepping)
-        int maxSteps = 1000; // Safety limit to prevent infinite loops
-        for (int stepCount = 0; stepCount < maxSteps; stepCount++)
+        var engine = _engine;
+        return Task.Run(() =>
         {
             try
             {
-                // Check if device is still connected before each step iteration
-                if (!_engine.IsConnectedTonanoCLR)
-                {
-                    LogDebug("Device disconnected during step loop");
-                    await HandleDeviceRebootDuringDebug();
-                    return true;
-                }
-                
-                // Get current frame state
-                var stack = _engine.GetThreadStack(pid);
-                if (stack == null || stack.m_data == null || stack.m_data.Length == 0)
-                {
-                    LogDebug("Lost thread stack during step - checking for reboot");
-                    var threads = _engine.GetThreadList();
-                    if (threads == null || threads.Length == 0)
-                    {
-                        LogDebug("No threads found - device likely rebooted");
-                        await HandleDeviceRebootDuringDebug();
-                        return true;
-                    }
-                    LogDebug($"Found {threads.Length} threads but lost current thread stack");
-                    break;
-                }
-                
-                var frame = stack.m_data[0];
-                
-                var stepBp = new WPCommands.Debugging_Execution_BreakpointDef
-                {
-                    m_id = -1,
-                    m_flags = stepFlags,
-                    m_pid = pid,
-                    m_depth = (uint)stack.m_data.Length - 1,  // Use actual current depth
-                    m_md = frame.m_md,
-                    m_IP = frame.m_IP,
-                    m_IPStart = 0,
-                    m_IPEnd = 0
-                };
-                
-                // Add step breakpoint along with existing user breakpoints
-                var allBreakpoints = _activeBreakpointDefs.ToList();
-                allBreakpoints.Add(stepBp);
-                _engine.SetBreakpoints(allBreakpoints.ToArray());
-                
-                // Small delay before resuming to let device process breakpoint setup
-                await Task.Delay(50);
-                
-                // Resume execution
-                _engine.ResumeExecution();
-                
-                // Wait for step to complete (IL-level)
-                // Pass starting IP/method so we can detect if we've actually moved before reporting a breakpoint hit
-                var (stopped, hitUserBreakpoint, userBpId, deviceRebooted) = await WaitForSingleILStep(pid, frame.m_IP, frame.m_md);
-                
-                if (deviceRebooted)
-                {
-                    // Device rebooted during step - this can happen when stepping over native code
-                    // that causes a device reset (e.g., hardware initialization, watchdog, etc.)
-                    LogDebug("Device rebooted during step operation");
-                    try { _engine.SetBreakpoints(_activeBreakpointDefs.ToArray()); } catch { }
-                    
-                    // Try to reconnect and re-apply breakpoints
-                    await HandleDeviceRebootDuringDebug();
-                    return true;
-                }
-            
-            if (!stopped)
-            {
-                LogDebug("Step did not complete");
-                break;
-            }
-            
-            if (hitUserBreakpoint)
-            {
-                // Hit a user breakpoint - stop here
-                LogDebug($"Hit user breakpoint {userBpId} during step");
-                _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "breakpoint",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true,
-                    HitBreakpointIds = new[] { userBpId }
-                });
-                return true;
-            }
-            
-            // Check if we're now on a different source line
-            var newStack = _engine.GetThreadStack(pid);
-            if (newStack == null || newStack.m_data == null || newStack.m_data.Length == 0)
-            {
-                // Thread stack not available - check if device rebooted or thread changed
-                LogDebug($"Lost thread stack for pid={pid} after step - checking for other threads...");
-                
-                var currentThreads = _engine.GetThreadList();
-                if (currentThreads != null && currentThreads.Length > 0)
-                {
-                    LogDebug($"Found {currentThreads.Length} thread(s): [{string.Join(", ", currentThreads)}]");
-                    
-                    // Try to get stack from first available thread
-                    var newPid = currentThreads[0];
-                    newStack = _engine.GetThreadStack(newPid);
-                    
-                    if (newStack != null && newStack.m_data != null && newStack.m_data.Length > 0)
-                    {
-                        LogDebug($"Got stack from thread {newPid}, continuing step check");
-                        pid = newPid;
-                        _stoppedThreadId = newPid;
-                        // Continue with the new stack below
-                    }
-                    else
-                    {
-                        // Still can't get a stack - handle as reboot
-                        LogDebug("Still no stack available from any thread");
-                        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                        await HandleDeviceRebootDuringDebug();
-                        return true;
-                    }
-                }
-                else
-                {
-                    LogDebug("No threads available - device likely rebooted");
-                    _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                    await HandleDeviceRebootDuringDebug();
-                    return true;
-                }
-            }
-            
-            var newFrame = newStack.m_data[0];
-            // Use TryGetSourceLocationForFrame which searches all loaded assemblies (works with Portable PDBs)
-            var (newLocation, _) = TryGetSourceLocationForFrame(newFrame.m_md, newFrame.m_IP);
-            int newLine = newLocation?.Line ?? -1;
-            string? newFile = newLocation?.SourceFile;
-            
-            // Check if we've moved to a different source line
-            bool differentLine = (newLine != startLine) || 
-                                 (newFile != startFile) ||
-                                 (newFrame.m_md != currentFrame.m_md);  // Different method
-            
-            // Also check if stack depth changed (stepped into or out of a method)
-            bool depthChanged = newStack.m_data.Length != (frameDepth + 1);
-            
-            if (differentLine || depthChanged || newLine < 0)
-            {
-                LogDebug($"Step complete: moved from line {startLine} to line {newLine} (steps={stepCount + 1})");
-                _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "step",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true
-                });
-                return true;
-            }
-            
-            // Still on same line - instead of doing more IL steps (which can crash the device),
-            // try to set a breakpoint at the next source line and resume to it.
-            // This is more reliable than rapid IL stepping.
-            LogDebug($"Still on line {newLine}, trying breakpoint-based approach (step {stepCount + 1}, IP=0x{newFrame.m_IP:X4})");
-            
-            // Only try breakpoint approach once - if it doesn't work, just return current position
-            if (stepCount == 0 && startFile != null && startLine > 0)
-            {
-                var nextLineLocation = _symbolResolver.GetNextLineBreakpointLocation(startFile, startLine, (int)currentFrame.m_md);
-                
-                if (nextLineLocation != null)
-                {
-                    // Resolve the assembly index for the device
-                    uint? deviceAssemblyIndex = null;
-                    var assemblyInfo = _assemblyManager.GetDeviceAssembly(nextLineLocation.AssemblyName);
-                    if (assemblyInfo == null)
-                    {
-                        var assemblyNameNoExt = Path.GetFileNameWithoutExtension(nextLineLocation.AssemblyName);
-                        assemblyInfo = _assemblyManager.GetDeviceAssembly(assemblyNameNoExt);
-                    }
-                    
-                    if (assemblyInfo != null)
-                    {
-                        deviceAssemblyIndex = (uint)assemblyInfo.DeviceIndex;
-                        
-                        LogDebug($"Setting temp breakpoint at line {nextLineLocation.Line}, IL={nextLineLocation.ILOffset}");
-                        
-                        // Create temporary step breakpoint at the next line
-                        var tempStepBp = new WPCommands.Debugging_Execution_BreakpointDef
-                        {
-                            m_id = -100, // Special ID for step breakpoint
-                            m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-                            m_pid = 0,
-                            m_depth = 0,
-                            m_md = (deviceAssemblyIndex.Value << 16) | ((uint)nextLineLocation.MethodToken & 0xFFFF),
-                            m_IP = (uint)nextLineLocation.ILOffset,
-                            m_IPStart = 0,
-                            m_IPEnd = 0
-                        };
-                        
-                        // Set breakpoints: user breakpoints + temp step breakpoint
-                        var tempAllBreakpoints = _activeBreakpointDefs.ToList();
-                        tempAllBreakpoints.Add(tempStepBp);
-                        _engine.SetBreakpoints(tempAllBreakpoints.ToArray());
-                        
-                        await Task.Delay(200); // Give device time to process breakpoint setup
-                        
-                        // Verify device is still connected before resuming
-                        if (!_engine.IsConnectedTonanoCLR)
-                        {
-                            LogDebug("Device disconnected before resume");
-                            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                            await HandleDeviceRebootDuringDebug();
-                            return true;
-                        }
-                        
-                        // Resume execution (not step!)
-                        _engine.ResumeExecution();
-                        
-                        // Wait for stop (with longer timeout for real execution)
-                        for (int waitCount = 0; waitCount < 300; waitCount++) // Up to 30 seconds
-                        {
-                            await Task.Delay(100);
-                            
-                            if (!_engine.IsConnectedTonanoCLR)
-                            {
-                                LogDebug("Device disconnected while waiting for breakpoint");
-                                _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                                await HandleDeviceRebootDuringDebug();
-                                return true;
-                            }
-                            
-                            var state = _engine.GetExecutionMode();
-                            bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-                            
-                            if (isStopped)
-                            {
-                                LogDebug($"Stopped after breakpoint-based step");
-                                
-                                // Restore original breakpoints
-                                _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                                
-                                // Check if we hit a user breakpoint
-                                var checkStack = _engine.GetThreadStack(pid);
-                                if (checkStack?.m_data != null && checkStack.m_data.Length > 0)
-                                {
-                                    var checkFrame = checkStack.m_data[0];
-                                    var userBp = _activeBreakpointDefs.FirstOrDefault(bp => 
-                                        bp.m_IP == checkFrame.m_IP && bp.m_md == checkFrame.m_md);
-                                    
-                                    if (userBp != null)
-                                    {
-                                        LogDebug($"Hit user breakpoint {userBp.m_id}");
-                                        RaiseEvent("stopped", new StoppedEventBody
-                                        {
-                                            Reason = "breakpoint",
-                                            ThreadId = (int)pid,
-                                            AllThreadsStopped = true,
-                                            HitBreakpointIds = new[] { (int)userBp.m_id }
-                                        });
-                                        return true;
-                                    }
-                                }
-                                
-                                // Normal step completion
-                                RaiseEvent("stopped", new StoppedEventBody
-                                {
-                                    Reason = "step",
-                                    ThreadId = (int)pid,
-                                    AllThreadsStopped = true
-                                });
-                                return true;
-                            }
-                        }
-                        
-                        // Timeout - restore breakpoints and report where we are
-                        LogDebug("Timeout waiting for breakpoint-based step");
-                        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                        try { _engine.PauseExecution(); } catch { }
-                    }
-                }
-            }
-            
-            // After first step, just report current position rather than risking more IL steps
-            LogDebug($"Reporting step at current position (line {newLine})");
-            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-            RaiseEvent("stopped", new StoppedEventBody
-            {
-                Reason = "step",
-                ThreadId = (int)pid,
-                AllThreadsStopped = true
-            });
-            return true;
-            
-            } // end try
-            catch (Exception ex)
-            {
-                LogDebug($"Exception during step loop: {ex.Message}");
-                // Check if this is a communication/reboot issue
-                if (!_engine.IsConnectedTonanoCLR)
-                {
-                    LogDebug("Device disconnected - handling reboot");
-                    await HandleDeviceRebootDuringDebug();
-                    return true;
-                }
-                // Other error - break out of loop
-                break;
-            }
-        }
-        
-        // Safety limit reached or error
-        LogDebug("Step limit reached or error");
-        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-        RaiseEvent("stopped", new StoppedEventBody
-        {
-            Reason = "step",
-            ThreadId = (int)pid,
-            AllThreadsStopped = true
-        });
-        return true;
-    }
-    
-    /// <summary>
-    /// Wait for a single IL-level step to complete.
-    /// Returns (stopped, hitUserBreakpoint, userBpId, deviceRebooted)
-    /// </summary>
-    /// <param name="pid">Thread ID</param>
-    /// <param name="startingIP">The IP we started from - used to detect if we actually moved</param>
-    /// <param name="startingMd">The method we started from</param>
-    private async Task<(bool stopped, bool hitUserBreakpoint, int userBpId, bool deviceRebooted)> WaitForSingleILStep(uint pid, uint startingIP, uint startingMd)
-    {
-        // First, wait for device to actually START running (leave stopped state)
-        // This is important because after ResumeExecution(), the device may still report as stopped briefly
-        for (int i = 0; i < 30; i++) // Up to 3 seconds to start running
-        {
-            await Task.Delay(100);
-            
-            try
-            {
-                if (!_engine.IsConnectedTonanoCLR)
-                {
-                    return (true, false, 0, true);
-                }
-                
-                var state = _engine.GetExecutionMode();
-                bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-                
-                if (!isStopped)
-                {
-                    LogDebug("IL step: device is now running, waiting for stop...");
-                    break;
-                }
-            }
-            catch { }
-        }
-        
-        int consecutiveErrors = 0;
-        const int maxConsecutiveErrors = 3;
-        
-        for (int i = 0; i < 100; i++) // Up to 10 seconds
-        {
-            try
-            {
-                // First check if we're still connected to the CLR
-                if (!_engine.IsConnectedTonanoCLR)
-                {
-                    LogDebug("Lost connection to nanoCLR during step - device may have rebooted");
-                    return (true, false, 0, true); // deviceRebooted = true
-                }
-                
-                var state = _engine.GetExecutionMode();
-                bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-                
-                // Reset error counter on successful call
-                consecutiveErrors = 0;
-                
-                if (isStopped)
-                {
-                    // Get actual current position from the stack
-                    var stack = _engine.GetThreadStack(pid);
-                    
-                    // Check if we lost the thread - this could mean the device rebooted
-                    if (stack == null || stack.m_data == null || stack.m_data.Length == 0)
-                    {
-                        // Try to get thread list to verify device state
-                        var threads = _engine.GetThreadList();
-                        if (threads == null || threads.Length == 0)
-                        {
-                            LogDebug("Device appears to have rebooted during step (no threads)");
-                            return (true, false, 0, true); // deviceRebooted = true
-                        }
-                        
-                        // We have threads but lost this specific one
-                        LogDebug($"Lost thread {pid} during step");
-                        return (true, false, 0, false);
-                    }
-                    
-                    uint currentIP = stack.m_data[0].m_IP;
-                    uint currentMd = stack.m_data[0].m_md;
-                    
-                    // Check if we've actually moved
-                    bool hasMoved = (currentIP != startingIP) || (currentMd != startingMd);
-                    
-                    // Check if current position matches any active breakpoint
-                    // Only report breakpoint hit if we're EXACTLY at a breakpoint's IP
-                    var matchingBp = _activeBreakpointDefs.FirstOrDefault(bp => 
-                        bp.m_IP == currentIP && bp.m_md == currentMd);
-                    
-                    if (matchingBp != null && hasMoved)
-                    {
-                        LogDebug($"Hit breakpoint {matchingBp.m_id}: currentIP=0x{currentIP:X4} matches bp IP=0x{matchingBp.m_IP:X4}");
-                        return (true, true, (int)matchingBp.m_id, false);
-                    }
-                    
-                    // Step completed normally (no breakpoint at current location, or haven't moved)
-                    return (true, false, 0, false);
-                }
+                return engine?.ResumeExecution() ?? false;
             }
             catch (Exception ex)
             {
-                consecutiveErrors++;
-                LogDebug($"Error during step wait (attempt {consecutiveErrors}): {ex.Message}");
-                
-                if (consecutiveErrors >= maxConsecutiveErrors)
-                {
-                    LogDebug("Multiple consecutive errors during step - device may have rebooted");
-                    return (true, false, 0, true); // deviceRebooted = true
-                }
-            }
-            
-            await Task.Delay(100);
-        }
-        
-        // Timeout - check if device is still connected before pausing
-        try
-        {
-            if (_engine.IsConnectedTonanoCLR)
-            {
-                _engine.PauseExecution();
-            }
-            else
-            {
-                LogDebug("Device disconnected during step timeout");
-                return (true, false, 0, true);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogDebug($"Error pausing after step timeout: {ex.Message}");
-            return (true, false, 0, true);
-        }
-        
-        return (true, false, 0, false);
-    }
-    
-    /// <summary>
-    /// Wait for device-level step to complete (legacy - kept for reference).
-    /// </summary>
-    private async Task WaitForDeviceStepComplete(uint pid, uint expectedDepth)
-    {
-        await Task.Delay(50);
-        
-        for (int i = 0; i < 100; i++) // Up to 10 seconds
-        {
-            var state = _engine.GetExecutionMode();
-            bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-            
-            if (isStopped)
-            {
-                var bpStatus = _engine.GetBreakpointStatus();
-                if (bpStatus != null)
-                {
-                    LogDebug($"Step stopped: id={bpStatus.m_id}, IP=0x{bpStatus.m_IP:X4}, flags=0x{bpStatus.m_flags:X4}, depth={bpStatus.m_depth}");
-                    
-                    // Check if this is a step completion (flags indicate step)
-                    ushort stepMask = (ushort)(
-                        WPCommands.Debugging_Execution_BreakpointDef.c_STEP_IN |
-                        WPCommands.Debugging_Execution_BreakpointDef.c_STEP_OVER |
-                        WPCommands.Debugging_Execution_BreakpointDef.c_STEP_OUT);
-                    
-                    bool isStepComplete = (bpStatus.m_flags & stepMask) != 0;
-                    bool isUserBreakpoint = bpStatus.m_id > 0 && _activeBreakpointDefs.Any(bp => bp.m_id == bpStatus.m_id);
-                    
-                    if (isStepComplete && !isUserBreakpoint)
-                    {
-                        // Step completed - check if we're at correct depth
-                        LogDebug($"Step complete at depth {bpStatus.m_depth}");
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "step",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true
-                        });
-                        return;
-                    }
-                    else if (isUserBreakpoint)
-                    {
-                        // Hit a user breakpoint during step
-                        LogDebug($"Hit user breakpoint {bpStatus.m_id} during step");
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "breakpoint",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true,
-                            HitBreakpointIds = new[] { (int)bpStatus.m_id }
-                        });
-                        return;
-                    }
-                }
-                
-                // Stopped for unknown reason - assume step complete
-                LogDebug("Device stopped, assuming step complete");
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "step",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true
-                });
-                return;
-            }
-            
-            await Task.Delay(100);
-        }
-        
-        // Timeout
-        LogDebug("Step timeout, forcing pause");
-        _engine.PauseExecution();
-        
-        RaiseEvent("stopped", new StoppedEventBody
-        {
-            Reason = "step",
-            ThreadId = (int)pid,
-            AllThreadsStopped = true
-        });
-    }
-
-    /// <summary>
-    /// Step to one of multiple target IL offsets using temporary breakpoints.
-    /// This handles loops where execution might go to any of several lines.
-    /// </summary>
-    private async Task<bool> StepToMultipleTargets(uint pid, uint methodToken, 
-        List<(uint ILOffset, int SourceLine, string? SourceFile)> targets)
-    {
-        var tempBreakpointIds = new List<int>();
-        var targetILOffsets = new HashSet<uint>();
-        var allBreakpoints = _activeBreakpointDefs.ToList();
-        
-        // Create temporary breakpoints at all target offsets
-        foreach (var target in targets)
-        {
-            var tempBpId = _nextBreakpointId++;
-            tempBreakpointIds.Add(tempBpId);
-            targetILOffsets.Add(target.ILOffset);
-            
-            var tempBp = new WPCommands.Debugging_Execution_BreakpointDef
-            {
-                m_id = (short)tempBpId,
-                m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-                m_pid = 0, // Any thread
-                m_depth = 0,
-                m_md = methodToken,
-                m_IP = target.ILOffset
-            };
-            
-            allBreakpoints.Add(tempBp);
-        }
-        
-        LogDebug($"Setting {tempBreakpointIds.Count} temp breakpoints for step");
-        
-        // Set all breakpoints on device
-        _engine.SetBreakpoints(allBreakpoints.ToArray());
-        
-        // Resume execution
-        _engine.ResumeExecution();
-        
-        // Wait for any breakpoint hit - pass target offsets so we can recognize step complete
-        await WaitForStepTargetHit(pid, tempBreakpointIds, targetILOffsets);
-        
-        // Remove temp breakpoints by resetting to only the active user breakpoints
-        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-        
-        return true;
-    }
-    
-    /// <summary>
-    /// Wait for step to complete by hitting one of the target IL offsets.
-    /// When a user breakpoint is at the same location as a target, the device reports
-    /// the user breakpoint ID, so we check both the ID and the IP address.
-    /// </summary>
-    private async Task WaitForStepTargetHit(uint pid, List<int> tempBreakpointIds, HashSet<uint> targetILOffsets)
-    {
-        await Task.Delay(50);
-        
-        for (int i = 0; i < 100; i++) // Up to 10 seconds
-        {
-            var state = _engine.GetExecutionMode();
-            bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-            
-            if (isStopped)
-            {
-                var bpStatus = _engine.GetBreakpointStatus();
-                if (bpStatus != null)
-                {
-                    LogDebug($"Breakpoint hit: id={bpStatus.m_id}, IP=0x{bpStatus.m_IP:X4}, flags=0x{bpStatus.m_flags:X4}");
-                    
-                    // Check if we stopped at one of our target IL offsets
-                    // This handles the case where a user breakpoint is at the same location
-                    if (targetILOffsets.Contains(bpStatus.m_IP))
-                    {
-                        // We hit a target location - step complete!
-                        LogDebug($"Hit step target at IP=0x{bpStatus.m_IP:X4} - step complete");
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "step",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true
-                        });
-                        return;
-                    }
-                    else if (bpStatus.m_id > 0 && _activeBreakpointDefs.Any(bp => bp.m_id == bpStatus.m_id))
-                    {
-                        // Hit a user breakpoint that's NOT at a step target
-                        // This means we skipped past our targets (shouldn't normally happen)
-                        LogDebug($"Hit user breakpoint {bpStatus.m_id} at unexpected location");
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "breakpoint",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true,
-                            HitBreakpointIds = new[] { (int)bpStatus.m_id }
-                        });
-                        return;
-                    }
-                }
-                
-                // Stopped but no recognized breakpoint - assume step complete
-                LogDebug("Device stopped, assuming step complete");
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "step",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true
-                });
-                return;
-            }
-            
-            await Task.Delay(100);
-        }
-        
-        // Timeout
-        LogDebug("Step timeout, forcing pause");
-        _engine.PauseExecution();
-        
-        RaiseEvent("stopped", new StoppedEventBody
-        {
-            Reason = "step",
-            ThreadId = (int)pid,
-            AllThreadsStopped = true
-        });
-    }
-
-    /// <summary>
-    /// Step to a specific IL offset using a temporary breakpoint
-    /// </summary>
-    private async Task<bool> StepToILOffset(uint pid, uint methodToken, uint ilOffset)
-    {
-        // Create a temporary breakpoint at the target IL offset
-        var tempBpId = _nextBreakpointId++;
-        var tempBp = new WPCommands.Debugging_Execution_BreakpointDef
-        {
-            m_id = (short)tempBpId,
-            m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-            m_pid = 0, // Any thread
-            m_depth = 0,
-            m_md = methodToken,
-            m_IP = ilOffset
-        };
-        
-        LogDebug($"Setting temp breakpoint {tempBpId} at IL offset 0x{ilOffset:X4}");
-        
-        // Add temp breakpoint to active breakpoints and set on device
-        var allBreakpoints = _activeBreakpointDefs.ToList();
-        allBreakpoints.Add(tempBp);
-        _engine.SetBreakpoints(allBreakpoints.ToArray());
-        
-        // Resume execution
-        _engine.ResumeExecution();
-        
-        // Wait for breakpoint hit
-        await WaitForBreakpointHit(pid, tempBpId);
-        
-        // Remove temp breakpoint
-        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-        
-        return true;
-    }
-    
-    /// <summary>
-    /// Perform a simple device-level step
-    /// </summary>
-    private async Task<bool> PerformSimpleStep(uint pid, 
-        WPCommands.Debugging_Thread_Stack.Reply.Call targetFrame,
-        ushort stepFlags, uint depth)
-    {
-        LogDebug($"Simple step: flags=0x{stepFlags:X4}, depth=0x{depth:X8}");
-        
-        var stepBp = new WPCommands.Debugging_Execution_BreakpointDef
-        {
-            m_id = -1,
-            m_flags = stepFlags,
-            m_pid = pid,
-            m_depth = depth,
-            m_md = targetFrame.m_md,
-            m_IP = targetFrame.m_IP
-        };
-        
-        var allBreakpoints = _activeBreakpointDefs.ToList();
-        allBreakpoints.Add(stepBp);
-        _engine.SetBreakpoints(allBreakpoints.ToArray());
-        
-        _engine.ResumeExecution();
-        
-        await WaitForStepComplete(pid);
-        
-        return true;
-    }
-    
-    /// <summary>
-    /// Wait for a specific breakpoint to be hit
-    /// </summary>
-    private async Task WaitForBreakpointHit(uint pid, int targetBpId)
-    {
-        await Task.Delay(50);
-        
-        for (int i = 0; i < 100; i++) // Up to 10 seconds
-        {
-            var state = _engine.GetExecutionMode();
-            bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-            
-            if (isStopped)
-            {
-                var bpStatus = _engine.GetBreakpointStatus();
-                if (bpStatus != null)
-                {
-                    LogDebug($"Breakpoint hit: id={bpStatus.m_id}, IP=0x{bpStatus.m_IP:X4}, flags=0x{bpStatus.m_flags:X4}");
-                    
-                    if (bpStatus.m_id == targetBpId)
-                    {
-                        // Hit our temp breakpoint - this is a step completion
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "step",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true
-                        });
-                        return;
-                    }
-                    else if (bpStatus.m_id > 0 && _activeBreakpointDefs.Any(bp => bp.m_id == bpStatus.m_id))
-                    {
-                        // Hit a user breakpoint
-                        LogDebug($"Hit user breakpoint {bpStatus.m_id} while stepping");
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "breakpoint",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true,
-                            HitBreakpointIds = new[] { (int)bpStatus.m_id }
-                        });
-                        return;
-                    }
-                }
-                
-                // Stopped but no recognized breakpoint - assume step complete
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "step",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true
-                });
-                return;
-            }
-            
-            await Task.Delay(100);
-        }
-        
-        // Timeout
-        LogDebug("Step timeout, forcing pause");
-        _engine.PauseExecution();
-        
-        RaiseEvent("stopped", new StoppedEventBody
-        {
-            Reason = "step",
-            ThreadId = (int)pid,
-            AllThreadsStopped = true
-        });
-    }
-    
-    /// <summary>
-    /// Get assembly name for a device method token
-    /// </summary>
-    private string GetAssemblyNameForToken(uint methodToken)
-    {
-        // Device token format: (assembly_index << 16) | method_row
-        uint assemblyIdx = methodToken & 0xFFFF0000;
-        
-        // Find the assembly with this index
-        var assemblyInfo = _assemblyManager.GetAssemblyByDeviceIndex((int)assemblyIdx);
-        if (assemblyInfo != null)
-        {
-            return assemblyInfo.Name;
-        }
-        
-        return "unknown";
-    }
-    
-    /// <summary>
-    /// Wait for a step operation to complete
-    /// </summary>
-    private async Task WaitForStepComplete(uint pid)
-    {
-        // Give the device time to execute the step
-        await Task.Delay(50);
-        
-        // Poll for step completion
-        for (int i = 0; i < 50; i++) // Up to 5 seconds
-        {
-            var state = _engine.GetExecutionMode();
-            bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
-            
-            if (isStopped)
-            {
-                // Check if we hit the step breakpoint
-                var bpStatus = _engine.GetBreakpointStatus();
-                if (bpStatus != null)
-                {
-                    LogDebug($"Step completed at IP: 0x{bpStatus.m_IP:X4}, flags=0x{bpStatus.m_flags:X4}");
-                    
-                    // Check if this is a step completion (m_id == -1) or a regular breakpoint
-                    if (bpStatus.m_id == -1 || 
-                        (bpStatus.m_flags & WPCommands.Debugging_Execution_BreakpointDef.c_STEP) != 0)
-                    {
-                        // Step completed
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "step",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true
-                        });
-                        return;
-                    }
-                    else if (bpStatus.m_id > 0)
-                    {
-                        // Hit a regular breakpoint while stepping
-                        LogDebug($"Hit breakpoint {bpStatus.m_id} while stepping");
-                        RaiseEvent("stopped", new StoppedEventBody
-                        {
-                            Reason = "breakpoint",
-                            ThreadId = (int)pid,
-                            AllThreadsStopped = true,
-                            HitBreakpointIds = new[] { (int)bpStatus.m_id }
-                        });
-                        return;
-                    }
-                }
-                
-                // Device is stopped but no breakpoint info - assume step complete
-                LogDebug("Device stopped, assuming step complete");
-                RaiseEvent("stopped", new StoppedEventBody
-                {
-                    Reason = "step",
-                    ThreadId = (int)pid,
-                    AllThreadsStopped = true
-                });
-                return;
-            }
-            
-            await Task.Delay(100);
-        }
-        
-        // Timeout - force pause
-        LogDebug("Step timeout, forcing pause");
-        _engine.PauseExecution();
-        
-        RaiseEvent("stopped", new StoppedEventBody
-        {
-            Reason = "step",
-            ThreadId = (int)pid,
-            AllThreadsStopped = true
-        });
-    }
-
-    /// <summary>
-    /// Step into (enter function)
-    /// </summary>
-    public async Task<bool> StepIn(int threadId)
-    {
-        if (!_isConnected || _engine == null)
-        {
-            return false;
-        }
-
-        try
-        {
-            LogDebug($"Step into (thread {threadId})");
-            
-            uint pid = threadId > 0 ? (uint)threadId : _stoppedThreadId;
-            var stack = _engine.GetThreadStack(pid);
-            
-            if (stack == null || stack.m_data == null || stack.m_data.Length == 0)
-            {
-                LogDebug("Could not get thread stack for stepping");
+                LogDebug($"ResumeExecution failed: {ex.Message}");
                 return false;
             }
+        });
+    }
 
-            // Find the first frame that has source (user code)
-            WPCommands.Debugging_Thread_Stack.Reply.Call? targetFrame = null;
-            
-            for (int i = 0; i < stack.m_data.Length; i++)
-            {
-                var frame = stack.m_data[i];
-                var (location, _) = TryGetSourceLocationForFrame(frame.m_md, frame.m_IP);
-                bool hasSource = location != null;
-                
-                if (hasSource)
-                {
-                    targetFrame = frame;
-                    break;
-                }
-            }
-            
-            if (targetFrame == null)
-            {
-                targetFrame = stack.m_data[0];
-            }
-            
-            // Create step into breakpoint
-            var stepBp = new WPCommands.Debugging_Execution_BreakpointDef
-            {
-                m_id = -1,
-                m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_STEP_IN,
-                m_pid = pid,
-                m_depth = WPCommands.Debugging_Execution_BreakpointDef.c_DEPTH_STEP_CALL,
-                m_md = targetFrame.m_md,
-                m_IP = targetFrame.m_IP
-            };
-            
-            var allBreakpoints = _activeBreakpointDefs.ToList();
-            allBreakpoints.Add(stepBp);
-            _engine.SetBreakpoints(allBreakpoints.ToArray());
-            
-            _engine.ResumeExecution();
-            
-            // Wait for step to complete
-            await WaitForStepComplete(pid);
-            
-            return true;
-        }
-        catch (Exception ex)
+    private async Task StopExecutionMonitor()
+    {
+        // Recovering from a device reboot replaces the monitor
+        while (_executionMonitorCts != null)
         {
-            LogInfo($"StepIn error: {ex.Message}");
-            return false;
+            _executionMonitorCts.Cancel();
+            _executionMonitorCts = null;
+            await _executionMonitor;
         }
     }
 
     /// <summary>
-    /// Step out (return from function)
+    /// Resume the execution, wait for the device to stop and complete the step in progress if any
     /// </summary>
-    public async Task<bool> StepOut(int threadId)
+    private async Task MonitorExecution(SourceStepper? stepper, CancellationToken cancellationToken, Task<bool>? resumeExecution = null)
     {
-        if (!_isConnected || _engine == null)
-        {
-            return false;
-        }
+        // Don't wait for it: the library sleeps for 500ms after the device replies, which adds up when stepping
+        var resume = resumeExecution ?? ResumeExecution();
 
         try
         {
-            LogDebug($"Step out (thread {threadId})");
-            
-            uint pid = threadId > 0 ? (uint)threadId : _stoppedThreadId;
-            var stack = _engine.GetThreadStack(pid);
-            
-            if (stack == null || stack.m_data == null || stack.m_data.Length == 0)
+            while (_isConnected && _engine != null)
             {
-                LogDebug("Could not get thread stack for stepping");
-                return false;
-            }
+                await Task.Delay(50, cancellationToken);
 
-            // Find the first frame that has source (user code)
-            WPCommands.Debugging_Thread_Stack.Reply.Call? targetFrame = null;
-            
-            for (int i = 0; i < stack.m_data.Length; i++)
-            {
-                var frame = stack.m_data[i];
-                var (location, _) = TryGetSourceLocationForFrame(frame.m_md, frame.m_IP);
-                bool hasSource = location != null;
-                
-                if (hasSource)
+                var state = _engine.GetExecutionMode();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (state == WPCommands.DebuggingExecutionChangeConditions.State.Unknown)
                 {
-                    targetFrame = frame;
-                    break;
+                    // No reply. A device that rebooted while stepping has lost the step and the breakpoints.
+                    if (stepper != null && !_engine.IsConnectedTonanoCLR)
+                    {
+                        LogDebug("Lost the device while stepping");
+                        await HandleDeviceRebootDuringDebug(cancellationToken);
+                        return;
+                    }
+                    continue;
+                }
+
+                if (!IsStopped(state))
+                {
+                    continue;
+                }
+
+                var hits = DequeueBreakpointHits();
+                if (hits.Count == 0)
+                {
+                    if (!resume.IsCompleted)
+                    {
+                        // This can be the state before resuming
+                        continue;
+                    }
+                    if (!await resume)
+                    {
+                        LogError("Failed to resume execution");
+                        SetInternalBreakpoint(null);
+                        _stoppedThreadId = GetStoppedThread(null);
+                        RaiseStopped("pause");
+                        return;
+                    }
+                }
+
+                var userHit = hits.FirstOrDefault(hit => hit.m_id > 0);
+
+                if (stepper == null)
+                {
+                    _stoppedThreadId = GetStoppedThread(userHit ?? hits.FirstOrDefault());
+                    RaiseStopped(userHit != null ? "breakpoint" : "pause", userHit);
+                    return;
+                }
+
+                var outcome = stepper.OnStopped(hits, GetFrames(stepper.Definition.m_pid));
+                LogDebug($"Step stopped: {outcome}");
+
+                switch (outcome)
+                {
+                    case StepOutcome.Continue:
+                        SetInternalBreakpoint(stepper.Definition);
+                        resume = ResumeExecution();
+                        break;
+
+                    case StepOutcome.ThreadExited:
+                        stepper = null;
+                        SetInternalBreakpoint(null);
+                        resume = ResumeExecution();
+                        break;
+
+                    default:
+                        SetInternalBreakpoint(null);
+                        _stoppedThreadId = GetStoppedThread(userHit ?? hits.FirstOrDefault());
+                        RaiseStopped(userHit != null ? "breakpoint" : "step", userHit);
+                        return;
                 }
             }
-            
-            if (targetFrame == null)
-            {
-                targetFrame = stack.m_data[0];
-            }
-            
-            // Create step out breakpoint
-            var stepBp = new WPCommands.Debugging_Execution_BreakpointDef
-            {
-                m_id = -1,
-                m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_STEP_OUT,
-                m_pid = pid,
-                m_depth = WPCommands.Debugging_Execution_BreakpointDef.c_DEPTH_STEP_RETURN,
-                m_md = targetFrame.m_md,
-                m_IP = targetFrame.m_IP
-            };
-            
-            var allBreakpoints = _activeBreakpointDefs.ToList();
-            allBreakpoints.Add(stepBp);
-            _engine.SetBreakpoints(allBreakpoints.ToArray());
-            
-            _engine.ResumeExecution();
-            
-            // Wait for step to complete
-            await WaitForStepComplete(pid);
-            
-            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when the user pauses, continues, steps or disconnects. Whatever comes next has to be sent after
+            // the resume request.
+            await resume;
         }
         catch (Exception ex)
         {
-            LogInfo($"StepOut error: {ex.Message}");
-            return false;
+            LogError($"Error waiting for the device to stop: {ex.Message}");
         }
     }
 
@@ -2319,9 +917,9 @@ public class DebugBridgeSession : IDisposable
                     string threadName;
                     if (stack != null && stack.m_data != null && stack.m_data.Length > 0)
                     {
-                        // Try to get method name for top frame
-                        var topFrame = stack.m_data[0];
-                        var methodName = _engine.GetMethodName(topFrame.m_md, false);
+                        // The oldest frame is the entry point of the thread
+                        var entryFrame = stack.m_data[0];
+                        var methodName = _engine.GetMethodName(entryFrame.m_md, false);
                         threadName = !string.IsNullOrEmpty(methodName) 
                             ? $"Thread {pid} ({methodName})" 
                             : $"Thread {pid}";
@@ -2354,16 +952,18 @@ public class DebugBridgeSession : IDisposable
     }
 
     /// <summary>
-    /// Get stack trace for a thread
+    /// Get stack trace for a thread, executing frame first
     /// </summary>
-    public async Task<List<StackFrameInfo>> GetStackTrace(int threadId, int startFrame, int levels)
+    /// <returns>The requested frames and the total number of frames in the thread</returns>
+    public async Task<(List<StackFrameInfo> Frames, int TotalFrames)> GetStackTrace(int threadId, int startFrame, int levels)
     {
         var frames = new List<StackFrameInfo>();
+        int totalFrames = 0;
         
         if (!_isConnected || _engine == null)
         {
             LogDebug("GetStackTrace: Not connected or engine is null");
-            return frames;
+            return (frames, totalFrames);
         }
 
         try
@@ -2379,6 +979,7 @@ public class DebugBridgeSession : IDisposable
             
             if (stack != null && stack.m_data != null)
             {
+                totalFrames = stack.m_data.Length;
                 int endFrame = levels > 0 
                     ? Math.Min(startFrame + levels, stack.m_data.Length) 
                     : stack.m_data.Length;
@@ -2387,7 +988,9 @@ public class DebugBridgeSession : IDisposable
                 
                 for (int i = startFrame; i < endFrame; i++)
                 {
-                    var frame = stack.m_data[i];
+                    // The device lists the oldest frame first
+                    int depth = stack.m_data.Length - 1 - i;
+                    var frame = stack.m_data[depth];
                     var frameId = _nextFrameId++;
                     
                     // Get method name
@@ -2418,7 +1021,7 @@ public class DebugBridgeSession : IDisposable
                     }
                     
                     // Store frame info including method token and assembly name for variable lookup
-                    _frameIdMap[frameId] = (threadId, i, frame.m_md, assemblyName);
+                    _frameIdMap[frameId] = ((int)pid, depth, frame.m_md, assemblyName);
                     
                     var stackFrame = new StackFrameInfo
                     {
@@ -2458,6 +1061,7 @@ public class DebugBridgeSession : IDisposable
                     Line = 1,
                     Column = 1
                 });
+                totalFrames = 1;
             }
         }
         catch (Exception ex)
@@ -2466,7 +1070,7 @@ public class DebugBridgeSession : IDisposable
         }
 
         await Task.CompletedTask;
-        return frames;
+        return (frames, totalFrames);
     }
 
     /// <summary>
@@ -4212,8 +2816,7 @@ public class DebugBridgeSession : IDisposable
             LogDebug("Re-enabling source-level debugging...");
             _engine.UpdateDebugFlags();
             
-            // Query device assemblies again after reboot
-            await QueryDeviceAssemblies();
+            await WaitForAssembliesLoaded();
             
             // Re-apply breakpoints now that assemblies are loaded with correct indices
             await ReapplyBreakpointsAfterReboot();
@@ -4241,18 +2844,13 @@ public class DebugBridgeSession : IDisposable
                 _engine.ResumeExecution();
                 
                 // Wait for the entry point breakpoint to be hit
-                await WaitForEntryPointHit(entryPointBp);
+                await WaitForEntryPointHit();
             }
             else
             {
                 // Resume execution and set up breakpoint polling
                 LogDebug("Resuming execution...");
-                _engine.ResumeExecution();
-                
-                // Cancel any existing polling task and start a new one
-                _breakpointPollCts?.Cancel();
-                _breakpointPollCts = new CancellationTokenSource();
-                _ = PollForBreakpointHitAsync(_breakpointPollCts.Token);
+                ResumeAndMonitor();
             }
 
             return true;
@@ -4315,12 +2913,8 @@ public class DebugBridgeSession : IDisposable
                 m_depth = 0
             };
             
-            // Add to active breakpoints and set on device
-            var allBreakpoints = _activeBreakpointDefs.ToList();
-            allBreakpoints.Add(entryBp);
-            
             LogDebug($"Setting entry point breakpoint: md=0x{entryBp.m_md:X8}, IP={entryBp.m_IP}");
-            bool success = _engine.SetBreakpoints(allBreakpoints.ToArray());
+            bool success = SetInternalBreakpoint(entryBp);
             LogDebug($"SetBreakpoints (with entry point) returned: {success}");
             
             return success ? entryBp : null;
@@ -4335,7 +2929,7 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Wait for the entry point breakpoint to be hit
     /// </summary>
-    private async Task WaitForEntryPointHit(WPCommands.Debugging_Execution_BreakpointDef? entryBp)
+    private async Task WaitForEntryPointHit()
     {
         if (_engine == null) return;
         
@@ -4353,19 +2947,18 @@ public class DebugBridgeSession : IDisposable
             }
             
             var state = _engine.GetExecutionMode();
-            bool isStopped = ((uint)state & 0x80000000) != 0;
+            bool isStopped = IsStopped(state);
             
             if (isStopped)
             {
                 LogDebug($"Device stopped (state: {state})");
                 
-                // Get thread list now that we have a running thread
-                _lastThreadList = _engine.GetThreadList();
-                _stoppedThreadId = _lastThreadList?.FirstOrDefault() ?? 1u;
-                LogDebug($"Thread list: [{string.Join(", ", _lastThreadList ?? Array.Empty<uint>())}], using {_stoppedThreadId}");
+                // A user breakpoint can be hit at the same place as the entry point one
+                var hits = DequeueBreakpointHits();
+                var bpStatus = hits.FirstOrDefault(hit => hit.m_id > 0) ?? hits.FirstOrDefault();
+                _stoppedThreadId = GetStoppedThread(bpStatus);
                 
                 // Check if we hit the entry point breakpoint or a user breakpoint
-                var bpStatus = _engine.GetBreakpointStatus();
                 if (bpStatus != null)
                 {
                     LogDebug($"Breakpoint status: id={bpStatus.m_id}, flags=0x{bpStatus.m_flags:X4}, IP={bpStatus.m_IP}");
@@ -4375,9 +2968,9 @@ public class DebugBridgeSession : IDisposable
                         // Hit entry point breakpoint - remove it and notify
                         LogDebug("Hit entry point breakpoint");
                         
-                        // Remove the entry point breakpoint (keep only user breakpoints)
-                        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
+                        SetInternalBreakpoint(null);
                         
+                        _stopReported = true;
                         RaiseEvent("stopped", new StoppedEventBody
                         {
                             Reason = "entry",
@@ -4392,12 +2985,9 @@ public class DebugBridgeSession : IDisposable
                         // Hit a user breakpoint
                         LogDebug($"Hit user breakpoint {bpStatus.m_id}");
                         
-                        // Remove entry point breakpoint if set
-                        if (entryBp != null)
-                        {
-                            _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                        }
+                        SetInternalBreakpoint(null);
                         
+                        _stopReported = true;
                         RaiseEvent("stopped", new StoppedEventBody
                         {
                             Reason = "breakpoint",
@@ -4412,12 +3002,9 @@ public class DebugBridgeSession : IDisposable
                 // Stopped for some other reason (step, pause, etc.)
                 LogDebug("Stopped (no specific breakpoint)");
                 
-                // Remove entry point breakpoint if set
-                if (entryBp != null)
-                {
-                    _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
-                }
+                SetInternalBreakpoint(null);
                 
+                _stopReported = true;
                 RaiseEvent("stopped", new StoppedEventBody
                 {
                     Reason = "entry",
@@ -4432,12 +3019,13 @@ public class DebugBridgeSession : IDisposable
         LogDebug("Timeout waiting for entry point hit");
         
         // Timed out - try to pause and report
+        SetInternalBreakpoint(null);
         _engine.PauseExecution();
         await Task.Delay(200);
         
-        _lastThreadList = _engine.GetThreadList();
-        _stoppedThreadId = _lastThreadList?.FirstOrDefault() ?? 1u;
+        _stoppedThreadId = GetStoppedThread(null);
         
+        _stopReported = true;
         RaiseEvent("stopped", new StoppedEventBody
         {
             Reason = "pause",
@@ -4450,9 +3038,10 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Query device for loaded assemblies and register them
     /// </summary>
-    private async Task QueryDeviceAssemblies()
+    /// <returns>The number of assemblies loaded</returns>
+    private int QueryDeviceAssemblies()
     {
-        if (_engine == null) return;
+        if (_engine == null) return 0;
         
         try
         {
@@ -4464,6 +3053,9 @@ public class DebugBridgeSession : IDisposable
             if (assemblies != null && assemblies.Count > 0)
             {
                 LogDebug($"Device has {assemblies.Count} assemblies loaded:");
+                
+                // The indexes can change every time the CLR starts
+                _assemblyManager.ClearDeviceAssemblies();
                 
                 foreach (var assembly in assemblies)
                 {
@@ -4483,6 +3075,8 @@ public class DebugBridgeSession : IDisposable
                         _assemblyManager.RegisterDeviceAssembly(name, version, 0, idx);
                     }
                 }
+                
+                return assemblies.Count;
             }
             else
             {
@@ -4494,7 +3088,56 @@ public class DebugBridgeSession : IDisposable
             LogDebug($"Error querying assemblies: {ex.Message}");
         }
         
-        await Task.CompletedTask;
+        return 0;
+    }
+
+    /// <summary>
+    /// When told to wait for the debugger the CLR stops before loading the assemblies. Their indexes, required to set
+    /// any breakpoint, are only known after it resumes: let it load them and stop it again before Main() runs.
+    /// </summary>
+    private async Task WaitForAssembliesLoaded()
+    {
+        if (_engine == null || QueryDeviceAssemblies() > 0)
+        {
+            return;
+        }
+
+        LogDebug("Waiting for the device to load the assemblies...");
+        SetInternalBreakpoint(new WPCommands.Debugging_Execution_BreakpointDef
+        {
+            m_id = -3,
+            m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_ASSEMBLIES_LOADED,
+            m_pid = WPCommands.Debugging_Execution_BreakpointDef.c_PID_ANY
+        });
+        _engine.ResumeExecution();
+
+        bool stopped = false;
+        for (int i = 0; i < 100 && !stopped; i++)
+        {
+            await Task.Delay(100);
+            stopped = IsStopped(_engine.GetExecutionMode());
+        }
+
+        DequeueBreakpointHits();
+        SetInternalBreakpoint(null);
+
+        // Targets with application domains can report it before the last assembly is loaded
+        int count = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            int previousCount = count;
+            count = QueryDeviceAssemblies();
+            if (count > 0 && count == previousCount)
+            {
+                break;
+            }
+            await Task.Delay(100);
+        }
+
+        if (!stopped || count == 0)
+        {
+            LogError("The device didn't report the loaded assemblies. Breakpoints may not be hit.");
+        }
     }
 
     /// <summary>
@@ -4642,7 +3285,7 @@ public class DebugBridgeSession : IDisposable
     /// Handle device reboot that occurred during a debug operation (like stepping).
     /// This can happen when stepping over native code that causes a device reset.
     /// </summary>
-    private async Task HandleDeviceRebootDuringDebug()
+    private async Task HandleDeviceRebootDuringDebug(CancellationToken cancellationToken)
     {
         LogDebug("Handling device reboot during debug operation...");
         
@@ -4650,12 +3293,12 @@ public class DebugBridgeSession : IDisposable
         {
             // Wait for device to come back up
             LogDebug("Waiting for device to restart...");
-            await Task.Delay(500);
+            await Task.Delay(500, cancellationToken);
             
             // Try to reconnect
             for (int attempt = 0; attempt < 20; attempt++)
             {
-                await Task.Delay(500);
+                await Task.Delay(500, cancellationToken);
                 
                 if (_engine.IsConnectedTonanoCLR)
                 {
@@ -4669,6 +3312,7 @@ public class DebugBridgeSession : IDisposable
             if (!_engine.IsConnectedTonanoCLR)
             {
                 LogDebug("Failed to reconnect after unexpected reboot");
+                _stopReported = true;
                 RaiseEvent("stopped", new StoppedEventBody
                 {
                     Reason = "exception",
@@ -4692,7 +3336,7 @@ public class DebugBridgeSession : IDisposable
             }
             
             // Query device assemblies again
-            await QueryDeviceAssemblies();
+            QueryDeviceAssemblies();
             
             // Re-apply breakpoints
             await ReapplyBreakpointsAfterReboot();
@@ -4703,7 +3347,7 @@ public class DebugBridgeSession : IDisposable
             try
             {
                 _engine.PauseExecution();
-                await Task.Delay(200);
+                await Task.Delay(200, cancellationToken);
             }
             catch (Exception pauseEx)
             {
@@ -4713,11 +3357,11 @@ public class DebugBridgeSession : IDisposable
             // Wait for a thread to appear
             for (int i = 0; i < 20; i++)
             {
-                await Task.Delay(200);
+                await Task.Delay(200, cancellationToken);
                 
                 // Check execution state
                 var state = _engine.GetExecutionMode();
-                bool isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
+                bool isStopped = IsStopped(state);
                 LogDebug($"Execution state check {i + 1}/20: stopped={isStopped}, state=0x{(uint)state:X8}");
                 
                 var threads = _engine.GetThreadList();
@@ -4731,16 +3375,18 @@ public class DebugBridgeSession : IDisposable
                     {
                         LogDebug("Pausing execution to regain control...");
                         _engine.PauseExecution();
-                        await Task.Delay(100);
+                        await Task.Delay(100, cancellationToken);
                     }
                     
                     // Verify we're now stopped
                     state = _engine.GetExecutionMode();
-                    isStopped = (state & WPCommands.DebuggingExecutionChangeConditions.State.Stopped) != 0;
+                    isStopped = IsStopped(state);
                     
                     if (isStopped)
                     {
                         // Send stopped event
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _stopReported = true;
                         RaiseEvent("stopped", new StoppedEventBody
                         {
                             Reason = "step",
@@ -4757,13 +3403,16 @@ public class DebugBridgeSession : IDisposable
             LogDebug("Could not pause after reboot, resuming execution with breakpoints...");
             
             // Start breakpoint polling
-            _breakpointPollCts?.Cancel();
-            _breakpointPollCts = new CancellationTokenSource();
-            _ = PollForBreakpointHitAsync(_breakpointPollCts.Token);
+            ResumeAndMonitor();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             LogDebug($"Error handling device reboot: {ex.Message}");
+            _stopReported = true;
             RaiseEvent("stopped", new StoppedEventBody
             {
                 Reason = "exception",
@@ -4791,7 +3440,11 @@ public class DebugBridgeSession : IDisposable
             LogDebug($"Re-applying {_breakpoints.Count} breakpoint(s) after CLR reboot...");
             
             // Clear old device breakpoint definitions (they had wrong assembly indices)
-            _activeBreakpointDefs.Clear();
+            lock (_breakpointLock)
+            {
+                _activeBreakpointDefs.Clear();
+                _internalBreakpointDef = null;
+            }
             
             // Collect breakpoint info to re-apply
             var breakpointsToReapply = _breakpoints.Values.ToList();
@@ -4814,31 +3467,13 @@ public class DebugBridgeSession : IDisposable
                 
                 if (bpLocation != null)
                 {
-                    // Get the assembly Idx from the device (now should have correct index)
-                    var assemblyInfo = _assemblyManager.GetDeviceAssembly(bpLocation.AssemblyName);
-                    if (assemblyInfo == null)
+                    var bpDef = CreateBreakpointDef(bp.Id, bpLocation);
+                    if (bpDef != null)
                     {
-                        // Try without extension
-                        var assemblyNameNoExt = Path.GetFileNameWithoutExtension(bpLocation.AssemblyName);
-                        assemblyInfo = _assemblyManager.GetDeviceAssembly(assemblyNameNoExt);
-                    }
-                    
-                    if (assemblyInfo != null)
-                    {
-                        bpLocation.AssemblyIdx = (uint)assemblyInfo.DeviceIndex;
-                        LogDebug($"    Assembly '{bpLocation.AssemblyName}' has device Idx 0x{bpLocation.AssemblyIdx:X8}");
-                        
-                        // Create the breakpoint definition for the device
-                        var bpDef = new WPCommands.Debugging_Execution_BreakpointDef
+                        lock (_breakpointLock)
                         {
-                            m_id = (short)bp.Id,
-                            m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-                            m_md = bpLocation.DeviceMethodIndex,
-                            m_IP = bpLocation.ILOffset,
-                            m_pid = WPCommands.Debugging_Execution_BreakpointDef.c_PID_ANY,
-                            m_depth = 0
-                        };
-                        _activeBreakpointDefs.Add(bpDef);
+                            _activeBreakpointDefs.Add(bpDef);
+                        }
                         
                         LogDebug($"    Created breakpoint def: id={bp.Id}, md=0x{bpDef.m_md:X8}, IP={bpDef.m_IP}");
                         
@@ -4865,7 +3500,7 @@ public class DebugBridgeSession : IDisposable
             if (_activeBreakpointDefs.Count > 0)
             {
                 LogDebug($"Setting {_activeBreakpointDefs.Count} breakpoint(s) on device...");
-                bool success = _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
+                bool success = InstallBreakpoints();
                 LogDebug($"SetBreakpoints returned: {success}");
                 
                 if (!success)
@@ -4959,33 +3594,7 @@ public class DebugBridgeSession : IDisposable
 
             // Query and register device assemblies
             LogDebug("Querying device assemblies...");
-            var deviceAssemblies = _engine.ResolveAllAssemblies();
-            if (deviceAssemblies != null && deviceAssemblies.Count > 0)
-            {
-                LogDebug($"Device has {deviceAssemblies.Count} assemblies loaded:");
-                foreach (var assembly in deviceAssemblies)
-                {
-                    if (assembly.Result != null)
-                    {
-                        var name = assembly.Result.Name;
-                        var version = new Version(
-                            assembly.Result.Version.MajorVersion,
-                            assembly.Result.Version.MinorVersion,
-                            assembly.Result.Version.BuildNumber,
-                            assembly.Result.Version.RevisionNumber);
-                        // Idx from device is in format (assembly_index << 16), extract actual index
-                        var rawIdx = assembly.Idx;
-                        var idx = (int)(rawIdx >> 16);
-                        
-                        LogDebug($"  Assembly Idx=0x{rawIdx:X8} (index={idx}): {name} v{version}");
-                        _assemblyManager.RegisterDeviceAssembly(name, version, 0, idx);
-                    }
-                }
-            }
-            else
-            {
-                LogDebug("WARNING: Could not resolve device assemblies");
-            }
+            QueryDeviceAssemblies();
 
             // Get thread list
             LogDebug("Getting thread list...");
@@ -5298,30 +3907,24 @@ public class DebugBridgeSession : IDisposable
                 var location = _symbolResolver.GetBreakpointLocation(bp.Source.Path, bp.Line.Value);
                 if (location != null)
                 {
+                    var bpDef = CreateBreakpointDef(bp.Id, location);
+                    if (bpDef == null)
+                    {
+                        continue;
+                    }
+
                     LogDebug($"Rebinding breakpoint {bp.Id} at {bp.Source.Path}:{bp.Line}");
                     
-                    bp.Verified = true;
-                    bp.Message = null;
-                    
-                    // Create the breakpoint definition for the device
-                    var bpDef = new WPCommands.Debugging_Execution_BreakpointDef
+                    lock (_breakpointLock)
                     {
-                        m_id = (short)bp.Id,
-                        m_flags = WPCommands.Debugging_Execution_BreakpointDef.c_HARD,
-                        m_md = location.MethodToken,
-                        m_IP = location.ILOffset,
-                        m_pid = WPCommands.Debugging_Execution_BreakpointDef.c_PID_ANY,
-                        m_depth = 0
-                    };
-                    _activeBreakpointDefs.Add(bpDef);
-                    
-                    // Update on device if connected
-                    if (_isConnected && _engine != null)
-                    {
-                        _engine.SetBreakpoints(_activeBreakpointDefs.ToArray());
+                        _activeBreakpointDefs.RemoveAll(definition => definition.m_id == bp.Id);
+                        _activeBreakpointDefs.Add(bpDef);
+                        bp.Verified = InstallBreakpoints();
                     }
+                    bp.Line = location.Line;
+                    bp.Message = bp.Verified ? null : "Failed to set breakpoint on device";
                     
-                    // Notify about the verified breakpoint
+                    // Notify about the breakpoint's installation status
                     RaiseEvent("breakpoint", new BreakpointEventBody
                     {
                         Reason = "changed",
@@ -5337,35 +3940,29 @@ public class DebugBridgeSession : IDisposable
     /// </summary>
     private (SourceLocation? Location, string? AssemblyName) TryGetSourceLocationForFrame(uint methodToken, uint ilOffset)
     {
-        // The method token from the device is in format: (assembly_index << 16) | method_row
-        // Extract the assembly index to try finding the right assembly first
-        uint assemblyIdx = methodToken & 0xFFFF0000;
-        
-        // Try to find the assembly by its device index
-        var assemblyInfo = _assemblyManager.GetAssemblyByDeviceIndex((int)assemblyIdx);
-        if (assemblyInfo != null)
-        {
-            var location = _symbolResolver.GetSourceLocation(assemblyInfo.Name, methodToken, ilOffset);
-            if (location != null)
-            {
-                LogDebug($"Source found via assembly index: {assemblyInfo.Name} -> {location.SourceFile}:{location.Line}");
-                return (location, assemblyInfo.Name);
-            }
-        }
-        
-        // Fall back to searching all loaded symbols
-        foreach (var assemblyName in _symbolResolver.GetLoadedAssemblies())
-        {
-            var location = _symbolResolver.GetSourceLocation(assemblyName, methodToken, ilOffset);
-            if (location != null)
-            {
-                LogDebug($"Source found via search: {assemblyName} -> {location.SourceFile}:{location.Line}");
-                return (location, assemblyName);
-            }
-        }
-        
-        LogDebug($"No source found for token 0x{methodToken:X8}, IL offset {ilOffset}");
-        return (null, null);
+        var assemblyName = GetAssemblyNameForToken(methodToken);
+        var location = assemblyName != null
+            ? _symbolResolver.GetSourceLocation(assemblyName, methodToken, ilOffset)
+            : null;
+
+        // Don't look in other assemblies: every assembly has methods with the same row numbers
+        return location != null ? (location, assemblyName) : (null, null);
+    }
+
+    /// <summary>
+    /// Get the name of the assembly of a device method token: (assembly_index << 16) | method_row
+    /// </summary>
+    private string? GetAssemblyNameForToken(uint methodToken)
+    {
+        return _assemblyManager.GetAssemblyByDeviceIndex((int)(methodToken >> 16))?.Name;
+    }
+
+    private StatementRange? GetStatementForFrame(StepFrame frame)
+    {
+        var assemblyName = GetAssemblyNameForToken(frame.MethodToken);
+        return assemblyName != null
+            ? _symbolResolver.GetStatementRange(assemblyName, frame.MethodToken, frame.IP)
+            : null;
     }
 
     #endregion

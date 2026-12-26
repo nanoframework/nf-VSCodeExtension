@@ -18,7 +18,7 @@ import {
     Breakpoint
 } from '@vscode/debugadapter';
 import { DebugProtocol } from '@vscode/debugprotocol';
-import { NanoRuntime, INanoBreakpoint } from './nanoRuntime';
+import { NanoRuntime, INanoBreakpoint, StoppedReason } from './nanoRuntime';
 import { Subject } from './utils/subject';
 import * as path from 'path';
 import { BridgeFamily } from './bridge/nanoBridge';
@@ -67,9 +67,6 @@ interface IAttachRequestArguments extends DebugProtocol.AttachRequestArguments {
  */
 export class NanoDebugSession extends LoggingDebugSession {
 
-    // We don't support multiple threads, so we use a hardcoded thread ID
-    private static readonly THREAD_ID = 1;
-
     private _runtime: NanoRuntime;
     private _variableHandles = new Handles<'locals' | 'globals' | string>();
     private _configurationDone = new Subject();
@@ -91,30 +88,17 @@ export class NanoDebugSession extends LoggingDebugSession {
         this._runtime = new NanoRuntime();
 
         // Setup event handlers
-        this._runtime.on('stopOnEntry', () => {
-            this.sendEvent(new StoppedEvent('entry', NanoDebugSession.THREAD_ID));
-        });
-
-        this._runtime.on('stopOnStep', () => {
-            this.sendEvent(new StoppedEvent('step', NanoDebugSession.THREAD_ID));
-        });
-
-        this._runtime.on('stopOnBreakpoint', () => {
-            this.sendEvent(new StoppedEvent('breakpoint', NanoDebugSession.THREAD_ID));
-        });
-
-        this._runtime.on('stopOnDataBreakpoint', () => {
-            this.sendEvent(new StoppedEvent('data breakpoint', NanoDebugSession.THREAD_ID));
-        });
-
-        this._runtime.on('stopOnException', (exception: string) => {
-            this.sendEvent(new StoppedEvent('exception', NanoDebugSession.THREAD_ID, exception));
+        this._runtime.on('stopped', (reason: StoppedReason, threadId: number, text?: string) => {
+            const event: DebugProtocol.StoppedEvent = new StoppedEvent(reason, threadId, text);
+            event.body.allThreadsStopped = true;
+            this.sendEvent(event);
         });
 
         this._runtime.on('breakpointValidated', (bp: INanoBreakpoint) => {
             this.sendEvent(new BreakpointEvent('changed', {
                 verified: bp.verified,
-                id: bp.id
+                id: bp.id,
+                line: bp.line ? this.convertDebuggerLineToClient(bp.line) : undefined
             } as DebugProtocol.Breakpoint));
         });
 
@@ -346,12 +330,15 @@ export class NanoDebugSession extends LoggingDebugSession {
         // Set new breakpoints
         const actualBreakpoints = await Promise.all(clientLines.map(async (line) => {
             const bp = await this._runtime.setBreakpoint(sourcePath, this.convertClientLineToDebugger(line));
-            return new Breakpoint(
+            const breakpoint: DebugProtocol.Breakpoint = new Breakpoint(
                 bp.verified,
                 this.convertDebuggerLineToClient(bp.line),
                 undefined,
                 new Source(path.basename(sourcePath), sourcePath)
-            ) as DebugProtocol.Breakpoint;
+            );
+            // Breakpoints are only verified once the program is loaded on the device: the id identifies them then
+            breakpoint.id = bp.id;
+            return breakpoint;
         }));
 
         // Send back the actual breakpoints
@@ -514,8 +501,8 @@ export class NanoDebugSession extends LoggingDebugSession {
     /**
      * Continue request - resume execution
      */
-    protected continueRequest(response: DebugProtocol.ContinueResponse, _args: DebugProtocol.ContinueArguments): void {
-        this._runtime.continue();
+    protected continueRequest(response: DebugProtocol.ContinueResponse, args: DebugProtocol.ContinueArguments): void {
+        this._runtime.continue(args.threadId);
         response.body = {
             allThreadsContinued: true
         };
@@ -525,32 +512,32 @@ export class NanoDebugSession extends LoggingDebugSession {
     /**
      * Next request - step over
      */
-    protected nextRequest(response: DebugProtocol.NextResponse, _args: DebugProtocol.NextArguments): void {
-        this._runtime.stepOver();
+    protected nextRequest(response: DebugProtocol.NextResponse, args: DebugProtocol.NextArguments): void {
+        this._runtime.stepOver(args.threadId);
         this.sendResponse(response);
     }
 
     /**
      * Step in request
      */
-    protected stepInRequest(response: DebugProtocol.StepInResponse, _args: DebugProtocol.StepInArguments): void {
-        this._runtime.stepIn();
+    protected stepInRequest(response: DebugProtocol.StepInResponse, args: DebugProtocol.StepInArguments): void {
+        this._runtime.stepIn(args.threadId);
         this.sendResponse(response);
     }
 
     /**
      * Step out request
      */
-    protected stepOutRequest(response: DebugProtocol.StepOutResponse, _args: DebugProtocol.StepOutArguments): void {
-        this._runtime.stepOut();
+    protected stepOutRequest(response: DebugProtocol.StepOutResponse, args: DebugProtocol.StepOutArguments): void {
+        this._runtime.stepOut(args.threadId);
         this.sendResponse(response);
     }
 
     /**
      * Pause request
      */
-    protected pauseRequest(response: DebugProtocol.PauseResponse, _args: DebugProtocol.PauseArguments): void {
-        this._runtime.pause();
+    protected pauseRequest(response: DebugProtocol.PauseResponse, args: DebugProtocol.PauseArguments): void {
+        this._runtime.pause(args.threadId);
         this.sendResponse(response);
     }
 

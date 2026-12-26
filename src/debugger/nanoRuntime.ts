@@ -140,6 +140,7 @@ export class NanoRuntime extends EventEmitter {
     // Debug state
     private _isRunning = false;
     private _isPaused = false;
+    private _sessionGeneration = 0;
     private _verbose = false;
     private _verbosity = 'none';
 
@@ -155,6 +156,21 @@ export class NanoRuntime extends EventEmitter {
         return normalized;
     }
 
+    private updateStoredBreakpoint(bp: INanoBreakpoint): INanoBreakpoint {
+        for (const bps of this._breakpoints.values()) {
+            const stored = bps.find(candidate => candidate.id === bp.id);
+            if (stored) {
+                stored.verified = bp.verified;
+                if (bp.line && bp.line > 0) {
+                    stored.line = bp.line;
+                }
+                return stored;
+            }
+        }
+
+        return bp;
+    }
+
     constructor() {
         super();
         this._bridge = new NanoBridge();
@@ -168,36 +184,12 @@ export class NanoRuntime extends EventEmitter {
         this._bridge.on('stopped', (reason: StoppedReason, threadId: number, exception?: string) => {
             this._isPaused = true;
             this.log(`Stopped event received: reason=${reason}, threadId=${threadId}`);
-            switch (reason) {
-                case 'entry':
-                    this.emit('stopOnEntry');
-                    break;
-                case 'step':
-                    this.emit('stopOnStep');
-                    break;
-                case 'breakpoint':
-                    this.emit('stopOnBreakpoint');
-                    break;
-                case 'exception':
-                    this.emit('stopOnException', exception);
-                    break;
-                case 'data breakpoint':
-                    this.emit('stopOnDataBreakpoint');
-                    break;
-                case 'pause':
-                    // Treat pause as entry for attach scenarios
-                    this.emit('stopOnEntry');
-                    break;
-                default:
-                    // Default to entry for unknown reasons
-                    this.log(`Unknown stop reason: ${reason}, treating as entry`);
-                    this.emit('stopOnEntry');
-                    break;
-            }
+            this.emit('stopped', reason, threadId, exception);
         });
 
         this._bridge.on('breakpointValidated', (bp: INanoBreakpoint) => {
-            this.emit('breakpointValidated', bp);
+            const stored = this.updateStoredBreakpoint(bp);
+            this.emit('breakpointValidated', stored);
         });
 
         this._bridge.on('output', (text: string, category: string) => {
@@ -206,6 +198,7 @@ export class NanoRuntime extends EventEmitter {
 
         this._bridge.on('terminated', () => {
             this._isRunning = false;
+            this._sessionGeneration++;
             this.emit('end');
         });
     }
@@ -221,6 +214,7 @@ export class NanoRuntime extends EventEmitter {
         verbosity?: string,
         runtimeVersion?: BridgeFamily
     ): Promise<boolean> {
+        this._sessionGeneration++;
         this._verbose = verbose || false;
         this._verbosity = verbosity || (verbose ? 'debug' : 'none');
         
@@ -297,6 +291,7 @@ export class NanoRuntime extends EventEmitter {
         verbosity?: string,
         runtimeVersion?: BridgeFamily
     ): Promise<boolean> {
+        this._sessionGeneration++;
         this._verbose = verbose || false;
         this._verbosity = verbosity || (verbose ? 'debug' : 'none');
         
@@ -507,37 +502,55 @@ export class NanoRuntime extends EventEmitter {
     /**
      * Continue execution
      */
-    public async continue(): Promise<void> {
-        this._isPaused = false;
-        await this._bridge.continue();
+    public async continue(threadId: number): Promise<void> {
+        await this.resume('continue', threadId, () => this._bridge.continue(threadId));
     }
 
     /**
      * Step over
      */
-    public async stepOver(): Promise<void> {
-        await this._bridge.stepOver();
+    public async stepOver(threadId: number): Promise<void> {
+        await this.resume('step over', threadId, () => this._bridge.stepOver(threadId));
     }
 
     /**
      * Step into
      */
-    public async stepIn(): Promise<void> {
-        await this._bridge.stepIn();
+    public async stepIn(threadId: number): Promise<void> {
+        await this.resume('step into', threadId, () => this._bridge.stepIn(threadId));
     }
 
     /**
      * Step out
      */
-    public async stepOut(): Promise<void> {
-        await this._bridge.stepOut();
+    public async stepOut(threadId: number): Promise<void> {
+        await this.resume('step out', threadId, () => this._bridge.stepOut(threadId));
+    }
+
+    /**
+     * Run a command that resumes the device. VS Code considers the device as running as soon as it's requested, so it
+     * has to be told when it didn't.
+     */
+    private async resume(name: string, threadId: number, command: () => Promise<boolean>): Promise<void> {
+        this._isPaused = false;
+        const generation = this._sessionGeneration;
+        if (!await command()) {
+            if (!this._isRunning || generation !== this._sessionGeneration) {
+                return;
+            }
+            this._isPaused = true;
+            this.emit('output', `Failed to ${name}. Check the device connection.`, 'stderr');
+            this.emit('stopped', 'pause', threadId);
+        }
     }
 
     /**
      * Pause execution
      */
-    public async pause(): Promise<void> {
-        await this._bridge.pause();
+    public async pause(threadId: number): Promise<void> {
+        if (!await this._bridge.pause(threadId)) {
+            this.emit('output', 'Failed to pause. Check the device connection.', 'stderr');
+        }
     }
 
     /**
@@ -601,6 +614,7 @@ export class NanoRuntime extends EventEmitter {
      */
     public async terminate(): Promise<void> {
         this.log('Terminating debug session');
+        this._sessionGeneration++;
         await this._bridge.terminate();
         this._isRunning = false;
     }
@@ -610,6 +624,7 @@ export class NanoRuntime extends EventEmitter {
      */
     public async disconnect(terminateDebuggee: boolean): Promise<void> {
         this.log(`Disconnecting (terminate: ${terminateDebuggee})`);
+        this._sessionGeneration++;
         await this._bridge.disconnect(terminateDebuggee);
         this._isRunning = false;
     }

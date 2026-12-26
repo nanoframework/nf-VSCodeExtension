@@ -298,36 +298,41 @@ export class NanoBridge extends EventEmitter {
     /**
      * Continue execution
      */
-    public async continue(): Promise<void> {
-        await this.sendCommand('continue', {});
+    public async continue(threadId: number): Promise<boolean> {
+        const response = await this.sendCommand('continue', { threadId });
+        return response?.success || false;
     }
 
     /**
      * Step over
      */
-    public async stepOver(): Promise<void> {
-        await this.sendCommand('stepOver', {});
+    public async stepOver(threadId: number): Promise<boolean> {
+        const response = await this.sendCommand('stepOver', { threadId });
+        return response?.success || false;
     }
 
     /**
      * Step into
      */
-    public async stepIn(): Promise<void> {
-        await this.sendCommand('stepIn', {});
+    public async stepIn(threadId: number): Promise<boolean> {
+        const response = await this.sendCommand('stepIn', { threadId });
+        return response?.success || false;
     }
 
     /**
      * Step out
      */
-    public async stepOut(): Promise<void> {
-        await this.sendCommand('stepOut', {});
+    public async stepOut(threadId: number): Promise<boolean> {
+        const response = await this.sendCommand('stepOut', { threadId });
+        return response?.success || false;
     }
 
     /**
      * Pause execution
      */
-    public async pause(): Promise<void> {
-        await this.sendCommand('pause', {});
+    public async pause(threadId: number): Promise<boolean> {
+        const response = await this.sendCommand('pause', { threadId });
+        return response?.success || false;
     }
 
     /**
@@ -556,7 +561,7 @@ export class NanoBridge extends EventEmitter {
                         break;
                     case 'breakpointValidated':
                     case 'breakpoint':
-                        this.emit('breakpointValidated', eventBody);
+                        this.emit('breakpointValidated', eventBody?.breakpoint ?? eventBody);
                         break;
                     case 'output':
                         this.emit('output', eventBody?.output || eventBody?.text, eventBody?.category || 'console');

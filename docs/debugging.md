@@ -172,11 +172,15 @@ Once paused at a breakpoint, use these commands:
 | Action | Shortcut | Description |
 |--------|----------|-------------|
 | **Continue** | `F5` | Resume execution until next breakpoint |
-| **Step Over** | `F10` | Execute current line, don't enter functions |
-| **Step Into** | `F11` | Execute current line, enter function calls |
+| **Step Over** | `F10` | Run to the next statement, don't enter functions |
+| **Step Into** | `F11` | Run to the next statement, enter function calls that have source |
 | **Step Out** | `Shift+F11` | Run until current function returns |
 | **Restart** | `Ctrl+Shift+F5` | Restart the debug session |
 | **Stop** | `Shift+F5` | End the debug session |
+
+Code is only stepped through when its source file is available on your machine. Library calls are run until they return.
+
+There is no time limit for a step: when stepping over a call that waits, use **Pause** to regain control.
 
 ## Inspecting Variables
 

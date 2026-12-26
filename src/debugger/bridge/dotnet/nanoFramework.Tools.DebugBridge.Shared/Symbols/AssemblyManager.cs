@@ -254,7 +254,7 @@ public class AssemblyManager : IDisposable
     }
 
     /// <summary>
-    /// Get device assembly by its device index (in shifted format, e.g., 0x00010000)
+    /// Get device assembly by its device index (the high 16 bits of the device tokens)
     /// </summary>
     public AssemblyInfo? GetAssemblyByDeviceIndex(int deviceIdx)
     {
@@ -368,6 +368,14 @@ public class AssemblyManager : IDisposable
                 yield return localAssembly.PdbxFilePath;
             }
         }
+    }
+
+    /// <summary>
+    /// Clear the assemblies loaded on the device
+    /// </summary>
+    public void ClearDeviceAssemblies()
+    {
+        _deviceAssemblies.Clear();
     }
 
     /// <summary>
