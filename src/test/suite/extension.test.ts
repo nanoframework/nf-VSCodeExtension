@@ -257,6 +257,7 @@ suite('Extension Test Suite', () => {
 	test('Stops again when the device rejects a step', async () => {
 		const runtime = new NanoRuntime();
 		const requests: number[] = [];
+		Reflect.set(runtime, '_isRunning', true);
 		(runtime as unknown as { _bridge: NanoBridge })._bridge.stepOver = async threadId => { requests.push(threadId); return false; };
 		const stops: unknown[][] = [];
 		runtime.on('stopped', (...args) => stops.push(args));
@@ -265,6 +266,23 @@ suite('Extension Test Suite', () => {
 
 		assert.deepStrictEqual(requests, [7]);
 		assert.deepStrictEqual(stops, [['pause', 7]]);
+	});
+
+	test('Does not report a rejected step after the session terminates', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		Reflect.set(runtime, '_isRunning', true);
+		let rejectStep: (result: boolean) => void = () => { throw new Error('Step was not started'); };
+		bridge.stepOver = () => new Promise(resolve => { rejectStep = resolve; });
+		const stops: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+
+		const step = runtime.stepOver(7);
+		bridge.emit('terminated');
+		rejectStep(false);
+		await step;
+
+		assert.deepStrictEqual(stops, []);
 	});
 
 	test('Requests reboot only for standalone deployment, not debug deployment', async () => {

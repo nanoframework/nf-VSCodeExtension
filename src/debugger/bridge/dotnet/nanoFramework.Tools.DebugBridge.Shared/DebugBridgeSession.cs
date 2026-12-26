@@ -109,6 +109,7 @@ public class DebugBridgeSession : IDisposable
     // loaded), if any, is installed along with the user ones
     private readonly object _breakpointLock = new();
     private WPCommands.Debugging_Execution_BreakpointDef? _internalBreakpointDef;
+    private bool _internalBreakpointDirty;
 
     // Current execution state
     private uint[]? _lastThreadList;
@@ -503,7 +504,12 @@ public class DebugBridgeSession : IDisposable
             {
                 definitions.Add(_internalBreakpointDef);
             }
-            return _engine?.SetBreakpoints(definitions.ToArray()) ?? false;
+            bool installed = _engine?.SetBreakpoints(definitions.ToArray()) ?? false;
+            if (installed)
+            {
+                _internalBreakpointDirty = false;
+            }
+            return installed;
         }
     }
 
@@ -511,11 +517,12 @@ public class DebugBridgeSession : IDisposable
     {
         lock (_breakpointLock)
         {
-            if (definition == null && _internalBreakpointDef == null)
+            if (definition == null && _internalBreakpointDef == null && !_internalBreakpointDirty)
             {
                 return true;
             }
             _internalBreakpointDef = definition;
+            _internalBreakpointDirty = true;
             return InstallBreakpoints();
         }
     }
@@ -601,13 +608,23 @@ public class DebugBridgeSession : IDisposable
         {
             LogDebug($"Continuing execution (thread {threadId})");
             await StopExecutionMonitor();
-            SetInternalBreakpoint(null);
-            if (!await ResumeExecution())
+            if (!SetInternalBreakpoint(null))
+            {
+                LogError("Failed to clear the internal breakpoint on the device");
+                return false;
+            }
+
+            bool resumed = await ResumeExecution();
+            if (!resumed && IsStopped(_engine.GetExecutionMode()))
             {
                 LogError("Failed to resume execution");
                 return false;
             }
-            ResumeAndMonitor(resumeExecution: Task.FromResult(true));
+            if (!resumed)
+            {
+                LogError("Resume was not confirmed; continuing to monitor the device");
+            }
+            ResumeAndMonitor(resumeExecution: Task.FromResult(resumed));
             return true;
         }
         catch (Exception ex)
@@ -712,14 +729,19 @@ public class DebugBridgeSession : IDisposable
                 return false;
             }
 
-            if (!await ResumeExecution())
+            bool resumed = await ResumeExecution();
+            if (!resumed && IsStopped(_engine.GetExecutionMode()))
             {
                 SetInternalBreakpoint(null);
                 LogError("Failed to start step execution");
                 return false;
             }
 
-            ResumeAndMonitor(stepper, Task.FromResult(true));
+            if (!resumed)
+            {
+                LogError("Step resume was not confirmed; continuing to monitor the device");
+            }
+            ResumeAndMonitor(stepper, Task.FromResult(resumed));
             return true;
         }
         catch (Exception ex)
@@ -814,6 +836,10 @@ public class DebugBridgeSession : IDisposable
                     if (!await resume)
                     {
                         LogError("Failed to resume execution");
+                        SetInternalBreakpoint(null);
+                        _stoppedThreadId = GetStoppedThread(null);
+                        RaiseStopped("pause");
+                        return;
                     }
                 }
 
@@ -2944,6 +2970,7 @@ public class DebugBridgeSession : IDisposable
                         
                         SetInternalBreakpoint(null);
                         
+                        _stopReported = true;
                         RaiseEvent("stopped", new StoppedEventBody
                         {
                             Reason = "entry",
@@ -2960,6 +2987,7 @@ public class DebugBridgeSession : IDisposable
                         
                         SetInternalBreakpoint(null);
                         
+                        _stopReported = true;
                         RaiseEvent("stopped", new StoppedEventBody
                         {
                             Reason = "breakpoint",
@@ -2976,6 +3004,7 @@ public class DebugBridgeSession : IDisposable
                 
                 SetInternalBreakpoint(null);
                 
+                _stopReported = true;
                 RaiseEvent("stopped", new StoppedEventBody
                 {
                     Reason = "entry",
@@ -2996,6 +3025,7 @@ public class DebugBridgeSession : IDisposable
         
         _stoppedThreadId = GetStoppedThread(null);
         
+        _stopReported = true;
         RaiseEvent("stopped", new StoppedEventBody
         {
             Reason = "pause",
@@ -3885,16 +3915,16 @@ public class DebugBridgeSession : IDisposable
 
                     LogDebug($"Rebinding breakpoint {bp.Id} at {bp.Source.Path}:{bp.Line}");
                     
-                    bp.Verified = true;
-                    bp.Message = null;
-                    
                     lock (_breakpointLock)
                     {
+                        _activeBreakpointDefs.RemoveAll(definition => definition.m_id == bp.Id);
                         _activeBreakpointDefs.Add(bpDef);
+                        bp.Verified = InstallBreakpoints();
                     }
-                    InstallBreakpoints();
+                    bp.Line = location.Line;
+                    bp.Message = bp.Verified ? null : "Failed to set breakpoint on device";
                     
-                    // Notify about the verified breakpoint
+                    // Notify about the breakpoint's installation status
                     RaiseEvent("breakpoint", new BreakpointEventBody
                     {
                         Reason = "changed",

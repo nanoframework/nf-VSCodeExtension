@@ -1,8 +1,10 @@
 using System.Text;
 using System.Text.Json;
+using System.Reflection;
 using nanoFramework.Tools.Debugger;
 using nanoFramework.Tools.Debugger.Compatibility;
 using nanoFramework.Tools.DebugBridge;
+using nanoFramework.Tools.DebugBridge.Protocol;
 using nanoFramework.Tools.DebugBridge.Stepping;
 using nanoFramework.Tools.DebugBridge.Symbols;
 using nanoFramework.Tools.DebugBridge.Commands;
@@ -32,7 +34,9 @@ var tests = new (string Name, Action Run)[]
     ("step in skips calls without source", StepInSkipsLibraryCalls),
     ("step out stops in the first caller with source", StepOutStopsInCallerWithSource),
     ("steps use the executing user frame", StepsUseExecutingUserFrame),
-    ("breakpoints and thread exit end a step", BreakpointAndThreadExitEndStep)
+    ("breakpoints and thread exit end a step", BreakpointAndThreadExitEndStep),
+    ("failed internal breakpoint removal is retried", FailedInternalBreakpointRemovalIsRetried),
+    ("failed pending breakpoint installation stays unverified", FailedPendingBreakpointInstallationStaysUnverified)
 };
 
 foreach (var test in tests)
@@ -59,6 +63,69 @@ static void CompatibleNativeAssembly()
         PeFormat.V2);
 
     Assert(result.IsCompatible, result.FormatMessage());
+}
+
+static void FailedInternalBreakpointRemovalIsRetried()
+{
+    using var session = new DebugBridgeSession();
+    var method = typeof(DebugBridgeSession).GetMethod("SetInternalBreakpoint", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+    bool Set(BreakpointDef? definition) => (bool)method.Invoke(session, [definition])!;
+    Assert(Set(null), "Clearing an already-empty breakpoint list should succeed.");
+    Assert(!Set(new BreakpointDef()), "Installation without a device must fail.");
+    Assert(!Set(null), "The failed installation must be cleared on the device.");
+    Assert(!Set(null), "A failed removal must be retried, not treated as successful.");
+}
+
+static void FailedPendingBreakpointInstallationStaysUnverified()
+{
+    var method = typeof(SymbolSample).GetMethod(nameof(SymbolSample.Run))!;
+    var assemblyPath = typeof(SymbolSample).Assembly.Location;
+    var directory = Directory.CreateTempSubdirectory().FullName;
+    try
+    {
+        File.Copy(Path.ChangeExtension(assemblyPath, ".pdb"), Path.Combine(directory, "Sample.pdb"));
+        using var pdb = new PortablePdbReader();
+        Assert(pdb.Load(Path.Combine(directory, "Sample.pdb")), "Could not load the sample PDB.");
+        var point = pdb.GetSequencePoints(method.MetadataToken)!.First();
+        var pdbxPath = Path.Combine(directory, "Sample.pdbx");
+        File.WriteAllText(pdbxPath, $$$"""
+            {"Assembly":{"FileName":"Sample.exe","Version":"1.0.0.0","Classes":[{"Name":"SymbolSample","Methods":[
+            {"Name":"Run","Token":{"CLR":"{{{method.MetadataToken:X8}}}","NanoCLR":"06000005"},"ILMap":[]}]}]}}
+            """);
+
+        using var session = new DebugBridgeSession();
+        session.GetAssemblyManager().RegisterDeviceAssembly("Sample", new Version(1, 0), 0, 1);
+        var breakpoint = new BreakpointInfo
+        {
+            Id = 7,
+            Line = point.StartLine,
+            Source = new SourceInfo { Path = point.DocumentPath }
+        };
+        var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var breakpoints = (Dictionary<int, BreakpointInfo>)typeof(DebugBridgeSession).GetField("_breakpoints", fields)!.GetValue(session)!;
+        breakpoints.Add(breakpoint.Id, breakpoint);
+        var events = new List<(bool Verified, string? Message)>();
+        session.OnEvent += (_, evt) =>
+        {
+            if (evt.Body is BreakpointEventBody { Breakpoint: { } bp })
+            {
+                events.Add((bp.Verified, bp.Message));
+            }
+        };
+
+        Assert(session.LoadSymbols(pdbxPath), "Could not load the sample symbols.");
+        typeof(DebugBridgeSession).GetMethod("RebindPendingBreakpoints", fields)!.Invoke(session, null);
+
+        Assert(events.Count == 2 && events.All(evt => !evt.Verified && evt.Message == "Failed to set breakpoint on device"),
+            "Each failed installation must report an unverified breakpoint.");
+        var definitions = (List<BreakpointDef>)typeof(DebugBridgeSession).GetField("_activeBreakpointDefs", fields)!.GetValue(session)!;
+        Assert(definitions.Count == 1, "Retrying a pending breakpoint must not duplicate its device definition.");
+    }
+    finally
+    {
+        Directory.Delete(directory, true);
+    }
 }
 
 static void StandaloneDeployRebootOption()
