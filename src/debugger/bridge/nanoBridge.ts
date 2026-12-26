@@ -243,13 +243,13 @@ export class NanoBridge extends EventEmitter {
     /**
      * Start execution
      */
-    public async startExecution(stopOnEntry?: boolean): Promise<boolean> {
+    public async startExecution(stopOnEntry?: boolean): Promise<boolean | undefined> {
         this.log(`startExecution called with stopOnEntry=${stopOnEntry}`);
         const response = await this.sendCommand('startExecution', { stopOnEntry });
         this.log(`startExecution response: ${JSON.stringify(response)}`);
         if (!response) {
             this.logError('startExecution: No response received (timeout or bridge died)');
-            return false;
+            return undefined;
         }
         if (!response.success) {
             this.logError(`startExecution failed: ${response.error || 'unknown error'}`);
@@ -298,33 +298,33 @@ export class NanoBridge extends EventEmitter {
     /**
      * Continue execution
      */
-    public async continue(threadId: number): Promise<boolean> {
+    public async continue(threadId: number): Promise<boolean | undefined> {
         const response = await this.sendCommand('continue', { threadId });
-        return response?.success || false;
+        return response?.success;
     }
 
     /**
      * Step over
      */
-    public async stepOver(threadId: number): Promise<boolean> {
+    public async stepOver(threadId: number): Promise<boolean | undefined> {
         const response = await this.sendCommand('stepOver', { threadId });
-        return response?.success || false;
+        return response?.success;
     }
 
     /**
      * Step into
      */
-    public async stepIn(threadId: number): Promise<boolean> {
+    public async stepIn(threadId: number): Promise<boolean | undefined> {
         const response = await this.sendCommand('stepIn', { threadId });
-        return response?.success || false;
+        return response?.success;
     }
 
     /**
      * Step out
      */
-    public async stepOut(threadId: number): Promise<boolean> {
+    public async stepOut(threadId: number): Promise<boolean | undefined> {
         const response = await this.sendCommand('stepOut', { threadId });
-        return response?.success || false;
+        return response?.success;
     }
 
     /**

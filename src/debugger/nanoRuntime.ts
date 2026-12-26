@@ -263,13 +263,15 @@ export class NanoRuntime extends EventEmitter {
 
             // Start execution (retry once after a delay if it fails — device may need more time after deploy)
             let executionStarted = await this._bridge.startExecution(stopOnEntry);
-            if (!executionStarted) {
+            if (executionStarted === false) {
                 this.log('First startExecution attempt failed, retrying after delay...');
                 await new Promise(resolve => setTimeout(resolve, 3000));
                 executionStarted = await this._bridge.startExecution(stopOnEntry);
             }
             if (!executionStarted) {
-                this.log('Failed to start execution after retry');
+                this.log(executionStarted === undefined
+                    ? 'Start execution timed out; the device may still be starting.'
+                    : 'Failed to start execution after retry');
                 return false;
             }
 
@@ -531,11 +533,16 @@ export class NanoRuntime extends EventEmitter {
      * Run a command that resumes the device. VS Code considers the device as running as soon as it's requested, so it
      * has to be told when it didn't.
      */
-    private async resume(name: string, threadId: number, command: () => Promise<boolean>): Promise<void> {
+    private async resume(name: string, threadId: number, command: () => Promise<boolean | undefined>): Promise<void> {
         this._isPaused = false;
         const generation = this._sessionGeneration;
-        if (!await command()) {
+        const result = await command();
+        if (result !== true) {
             if (!this._isRunning || generation !== this._sessionGeneration) {
+                return;
+            }
+            if (result === undefined) {
+                this.emit('output', `Timed out waiting to ${name}; the device state is unknown.`, 'stderr');
                 return;
             }
             this._isPaused = true;

@@ -285,6 +285,37 @@ suite('Extension Test Suite', () => {
 		assert.deepStrictEqual(stops, []);
 	});
 
+	test('Does not report a stop when a step times out', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		Reflect.set(runtime, '_isRunning', true);
+		bridge.stepOver = async () => undefined;
+		const stops: unknown[][] = [];
+		const output: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+		runtime.on('output', (...args) => output.push(args));
+
+		await runtime.stepOver(7);
+
+		assert.deepStrictEqual(stops, []);
+		assert.match(String(output[0]?.[0]), /timed out.*state is unknown/i);
+	});
+
+	test('Does not retry a launch when its response times out', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		bridge.initialize = async () => true;
+		bridge.connect = async () => true;
+		bridge.loadSymbols = async () => 0;
+		bridge.deploy = async () => true;
+		bridge.setExceptionHandling = async () => {};
+		let starts = 0;
+		bridge.startExecution = async () => { starts++; return undefined; };
+
+		assert.strictEqual(await runtime.start('/app'), false);
+		assert.strictEqual(starts, 1);
+	});
+
 	test('Requests reboot only for standalone deployment, not debug deployment', async () => {
 		const bridge = new NanoBridge('deployment', 2);
 		const requests: unknown[] = [];

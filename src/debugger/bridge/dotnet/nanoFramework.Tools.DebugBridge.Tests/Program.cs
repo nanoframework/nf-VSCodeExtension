@@ -68,13 +68,20 @@ static void CompatibleNativeAssembly()
 static void FailedInternalBreakpointRemovalIsRetried()
 {
     using var session = new DebugBridgeSession();
-    var method = typeof(DebugBridgeSession).GetMethod("SetInternalBreakpoint", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    var method = typeof(DebugBridgeSession).GetMethod("SetInternalBreakpoint", fields)!;
+    var definitionField = typeof(DebugBridgeSession).GetField("_internalBreakpointDef", fields)!;
+    var dirtyField = typeof(DebugBridgeSession).GetField("_internalBreakpointDirty", fields)!;
 
     bool Set(BreakpointDef? definition) => (bool)method.Invoke(session, [definition])!;
+    void AssertPendingRemoval() => Assert(definitionField.GetValue(session) == null && (bool)dirtyField.GetValue(session)!,
+        "A failed removal must clear the definition and leave it dirty.");
     Assert(Set(null), "Clearing an already-empty breakpoint list should succeed.");
     Assert(!Set(new BreakpointDef()), "Installation without a device must fail.");
     Assert(!Set(null), "The failed installation must be cleared on the device.");
+    AssertPendingRemoval();
     Assert(!Set(null), "A failed removal must be retried, not treated as successful.");
+    AssertPendingRemoval();
 }
 
 static void FailedPendingBreakpointInstallationStaysUnverified()
@@ -105,22 +112,37 @@ static void FailedPendingBreakpointInstallationStaysUnverified()
         var fields = BindingFlags.Instance | BindingFlags.NonPublic;
         var breakpoints = (Dictionary<int, BreakpointInfo>)typeof(DebugBridgeSession).GetField("_breakpoints", fields)!.GetValue(session)!;
         breakpoints.Add(breakpoint.Id, breakpoint);
-        var events = new List<(bool Verified, string? Message)>();
+        breakpoints.Add(8, new BreakpointInfo
+        {
+            Id = 8,
+            Line = point.StartLine,
+            Source = new SourceInfo { Path = point.DocumentPath }
+        });
+        var events = new List<(int Id, bool Verified, string? Message)>();
         session.OnEvent += (_, evt) =>
         {
             if (evt.Body is BreakpointEventBody { Breakpoint: { } bp })
             {
-                events.Add((bp.Verified, bp.Message));
+                events.Add((bp.Id, bp.Verified, bp.Message));
             }
         };
 
         Assert(session.LoadSymbols(pdbxPath), "Could not load the sample symbols.");
-        typeof(DebugBridgeSession).GetMethod("RebindPendingBreakpoints", fields)!.Invoke(session, null);
+        var rebind = typeof(DebugBridgeSession).GetMethod("RebindPendingBreakpoints", fields, [typeof(Func<bool>)])!;
+        int installations = 0;
+        rebind.Invoke(session, [new Func<bool>(() => { installations++; return false; })]);
 
-        Assert(events.Count == 2 && events.All(evt => !evt.Verified && evt.Message == "Failed to set breakpoint on device"),
-            "Each failed installation must report an unverified breakpoint.");
+        Assert(events.Count == 4 && events.All(evt => !evt.Verified && evt.Message == "Failed to set breakpoint on device")
+            && events.Count(evt => evt.Id == 7) == 2 && events.Count(evt => evt.Id == 8) == 2,
+            "Each failed batch installation must report both breakpoints as unverified.");
         var definitions = (List<BreakpointDef>)typeof(DebugBridgeSession).GetField("_activeBreakpointDefs", fields)!.GetValue(session)!;
-        Assert(definitions.Count == 1, "Retrying a pending breakpoint must not duplicate its device definition.");
+        Assert(definitions.Count == 2, "Retrying pending breakpoints must not duplicate their device definitions.");
+
+        rebind.Invoke(session, [new Func<bool>(() => { installations++; return true; })]);
+        Assert(installations == 2, "Each rebind must install all pending definitions once.");
+        Assert(events.Count == 6 && events.Skip(4).All(evt => evt.Verified && evt.Message == null)
+            && events.Skip(4).Select(evt => evt.Id).Order().SequenceEqual([7, 8]),
+            "A successful retry must report both installed breakpoints as verified.");
     }
     finally
     {

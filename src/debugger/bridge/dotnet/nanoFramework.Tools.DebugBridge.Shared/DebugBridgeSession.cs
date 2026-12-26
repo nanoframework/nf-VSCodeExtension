@@ -116,6 +116,8 @@ public class DebugBridgeSession : IDisposable
     private uint _stoppedThreadId;
     private CancellationTokenSource? _executionMonitorCts;
     private Task _executionMonitor = Task.CompletedTask;
+    private SourceStepper? _monitorStepper;
+    private volatile bool _recoveringFromReboot;
     private bool _stopReported;
 
     /// <summary>
@@ -647,7 +649,7 @@ public class DebugBridgeSession : IDisposable
         try
         {
             LogDebug($"Pausing execution (thread {threadId})");
-            await StopExecutionMonitor();
+            await StopExecutionMonitor(finishRebootRecovery: true);
 
             if (_stopReported)
             {
@@ -658,7 +660,7 @@ public class DebugBridgeSession : IDisposable
             if (!_engine.PauseExecution())
             {
                 LogError("Failed to pause execution");
-                ResumeAndMonitor();
+                ResumeAndMonitor(_monitorStepper, Task.FromResult(true));
                 return false;
             }
 
@@ -759,6 +761,7 @@ public class DebugBridgeSession : IDisposable
         _executionMonitorCts?.Cancel();
         _executionMonitorCts = new CancellationTokenSource();
         _stopReported = false;
+        _monitorStepper = stepper;
         var token = _executionMonitorCts.Token;
         _executionMonitor = Task.Run(() => MonitorExecution(stepper, token, resumeExecution));
     }
@@ -780,11 +783,16 @@ public class DebugBridgeSession : IDisposable
         });
     }
 
-    private async Task StopExecutionMonitor()
+    private async Task StopExecutionMonitor(bool finishRebootRecovery = false)
     {
         // Recovering from a device reboot replaces the monitor
         while (_executionMonitorCts != null)
         {
+            if (finishRebootRecovery && _recoveringFromReboot)
+            {
+                await _executionMonitor;
+                continue;
+            }
             _executionMonitorCts.Cancel();
             _executionMonitorCts = null;
             await _executionMonitor;
@@ -814,7 +822,15 @@ public class DebugBridgeSession : IDisposable
                     if (stepper != null && !_engine.IsConnectedTonanoCLR)
                     {
                         LogDebug("Lost the device while stepping");
-                        await HandleDeviceRebootDuringDebug(cancellationToken);
+                        _recoveringFromReboot = true;
+                        try
+                        {
+                            await HandleDeviceRebootDuringDebug(cancellationToken);
+                        }
+                        finally
+                        {
+                            _recoveringFromReboot = false;
+                        }
                         return;
                     }
                     continue;
@@ -858,18 +874,35 @@ public class DebugBridgeSession : IDisposable
                 switch (outcome)
                 {
                     case StepOutcome.Continue:
-                        SetInternalBreakpoint(stepper.Definition);
+                        if (!SetInternalBreakpoint(stepper.Definition))
+                        {
+                            LogError("Failed to install the next step breakpoint; execution remains stopped");
+                            SetInternalBreakpoint(null);
+                            _stoppedThreadId = GetStoppedThread(null);
+                            RaiseStopped("pause");
+                            return;
+                        }
                         resume = ResumeExecution();
                         break;
 
                     case StepOutcome.ThreadExited:
                         stepper = null;
-                        SetInternalBreakpoint(null);
+                        _monitorStepper = null;
+                        if (!SetInternalBreakpoint(null))
+                        {
+                            LogError("Failed to clear the step breakpoint after thread exit; execution remains stopped");
+                            _stoppedThreadId = GetStoppedThread(null);
+                            RaiseStopped("pause");
+                            return;
+                        }
                         resume = ResumeExecution();
                         break;
 
                     default:
-                        SetInternalBreakpoint(null);
+                        if (!SetInternalBreakpoint(null))
+                        {
+                            LogError("Failed to clear the completed step breakpoint; it will be retried before continuing");
+                        }
                         _stoppedThreadId = GetStoppedThread(userHit ?? hits.FirstOrDefault());
                         RaiseStopped(userHit != null ? "breakpoint" : "step", userHit);
                         return;
@@ -3020,8 +3053,14 @@ public class DebugBridgeSession : IDisposable
         
         // Timed out - try to pause and report
         SetInternalBreakpoint(null);
-        _engine.PauseExecution();
+        bool pauseAcknowledged = _engine.PauseExecution();
         await Task.Delay(200);
+        if (!pauseAcknowledged || !IsStopped(_engine.GetExecutionMode()))
+        {
+            LogError("Could not confirm pause after entry point timeout; continuing to monitor the device");
+            ResumeAndMonitor(resumeExecution: Task.FromResult(true));
+            return;
+        }
         
         _stoppedThreadId = GetStoppedThread(null);
         
@@ -3430,7 +3469,7 @@ public class DebugBridgeSession : IDisposable
     /// </summary>
     private async Task ReapplyBreakpointsAfterReboot()
     {
-        if (_engine == null || _breakpoints.Count == 0)
+        if (_engine == null)
         {
             return;
         }
@@ -3444,6 +3483,12 @@ public class DebugBridgeSession : IDisposable
             {
                 _activeBreakpointDefs.Clear();
                 _internalBreakpointDef = null;
+                _internalBreakpointDirty = false;
+            }
+
+            if (_breakpoints.Count == 0)
+            {
+                return;
             }
             
             // Collect breakpoint info to re-apply
@@ -3896,8 +3941,11 @@ public class DebugBridgeSession : IDisposable
     /// <summary>
     /// Try to rebind any unverified breakpoints using newly loaded symbols
     /// </summary>
-    private void RebindPendingBreakpoints()
+    private void RebindPendingBreakpoints() => RebindPendingBreakpoints(InstallBreakpoints);
+
+    private void RebindPendingBreakpoints(Func<bool> installBreakpoints)
     {
+        var rebound = new List<BreakpointInfo>();
         foreach (var kvp in _breakpoints)
         {
             var bp = kvp.Value;
@@ -3919,19 +3967,28 @@ public class DebugBridgeSession : IDisposable
                     {
                         _activeBreakpointDefs.RemoveAll(definition => definition.m_id == bp.Id);
                         _activeBreakpointDefs.Add(bpDef);
-                        bp.Verified = InstallBreakpoints();
                     }
                     bp.Line = location.Line;
-                    bp.Message = bp.Verified ? null : "Failed to set breakpoint on device";
-                    
-                    // Notify about the breakpoint's installation status
-                    RaiseEvent("breakpoint", new BreakpointEventBody
-                    {
-                        Reason = "changed",
-                        Breakpoint = bp
-                    });
+                    rebound.Add(bp);
                 }
             }
+        }
+
+        if (rebound.Count == 0)
+        {
+            return;
+        }
+
+        bool installed = installBreakpoints();
+        foreach (var bp in rebound)
+        {
+            bp.Verified = installed;
+            bp.Message = installed ? null : "Failed to set breakpoint on device";
+            RaiseEvent("breakpoint", new BreakpointEventBody
+            {
+                Reason = "changed",
+                Breakpoint = bp
+            });
         }
     }
 
