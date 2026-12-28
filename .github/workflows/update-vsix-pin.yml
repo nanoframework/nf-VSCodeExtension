@@ -100,7 +100,14 @@ jobs:
           if [[ -n "$remote_sha" ]]; then
             git fetch --no-tags origin "$ref"
             if git diff --quiet FETCH_HEAD -- scripts/build.ps1; then
-              push_update=false
+              if git merge-base --is-ancestor HEAD FETCH_HEAD; then
+                push_update=false
+              else
+                status=$?
+                if [[ "$status" -ne 1 ]]; then
+                  exit "$status"
+                fi
+              fi
             else
               status=$?
               if [[ "$status" -ne 1 ]]; then
