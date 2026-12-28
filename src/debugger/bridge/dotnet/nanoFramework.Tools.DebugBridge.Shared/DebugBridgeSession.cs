@@ -394,13 +394,17 @@ public class DebugBridgeSession : IDisposable
                 Source = new SourceInfo { Path = bpLocation?.SourceFile ?? file, Name = Path.GetFileName(file) }
             };
 
-            if (bpDef != null)
+            lock (_breakpointLock)
             {
-                lock (_breakpointLock)
+                _breakpoints[breakpointId] = breakpoint;
+                if (bpDef != null)
                 {
                     _activeBreakpointDefs.Add(bpDef);
                 }
+            }
 
+            if (bpDef != null)
+            {
                 LogDebug($"Setting breakpoint on device: id={breakpointId}, md=0x{bpDef.m_md:X8}, IP={bpDef.m_IP}");
                 if (!InstallBreakpoints())
                 {
@@ -417,8 +421,6 @@ public class DebugBridgeSession : IDisposable
                 LogDebug(breakpoint.Message);
             }
             
-            _breakpoints[breakpointId] = breakpoint;
-
             await Task.CompletedTask;
             
             // Send breakpoint event
@@ -451,12 +453,17 @@ public class DebugBridgeSession : IDisposable
         {
             LogDebug($"Removing breakpoint {breakpointId}");
             
-            if (_breakpoints.Remove(breakpointId))
+            bool removed;
+            lock (_breakpointLock)
             {
-                lock (_breakpointLock)
+                removed = _breakpoints.Remove(breakpointId);
+                if (removed)
                 {
                     _activeBreakpointDefs.RemoveAll(bp => bp.m_id == breakpointId);
                 }
+            }
+            if (removed)
+            {
                 InstallBreakpoints();
                 
                 await Task.CompletedTask;
@@ -851,6 +858,12 @@ public class DebugBridgeSession : IDisposable
                         {
                             recovery.TrySetResult();
                         }
+                        return;
+                    }
+                    if (stepper == null && !_engine.IsConnectedTonanoCLR)
+                    {
+                        LogError("Lost the device while monitoring execution");
+                        RaiseStopped("exception");
                         return;
                     }
                     continue;
@@ -3128,7 +3141,7 @@ public class DebugBridgeSession : IDisposable
                 LogDebug($"Device has {assemblies.Count} assemblies loaded:");
                 
                 // The indexes can change every time the CLR starts
-                _assemblyManager.ClearDeviceAssemblies();
+                var stagedAssemblies = new List<(string name, Version version, uint checksum, int index)>();
                 
                 foreach (var assembly in assemblies)
                 {
@@ -3145,9 +3158,10 @@ public class DebugBridgeSession : IDisposable
                         var idx = (int)(rawIdx >> 16);
                         
                         LogDebug($"  Assembly Idx=0x{rawIdx:X8} (index={idx}): {name} v{version}");
-                        _assemblyManager.RegisterDeviceAssembly(name, version, 0, idx);
+                        stagedAssemblies.Add((name, version, 0, idx));
                     }
                 }
+                _assemblyManager.ReplaceDeviceAssemblies(stagedAssemblies);
                 
                 return assemblies.Count;
             }
@@ -3508,23 +3522,21 @@ public class DebugBridgeSession : IDisposable
 
         try
         {
-            LogDebug($"Re-applying {_breakpoints.Count} breakpoint(s) after CLR reboot...");
-            
             // Clear old device breakpoint definitions (they had wrong assembly indices)
+            List<BreakpointInfo> breakpointsToReapply;
             lock (_breakpointLock)
             {
+                breakpointsToReapply = _breakpoints.Values.ToList();
                 _activeBreakpointDefs.Clear();
                 _internalBreakpointDirty |= _internalBreakpointDef != null;
                 _internalBreakpointDef = null;
             }
 
-            if (_breakpoints.Count == 0)
+            LogDebug($"Re-applying {breakpointsToReapply.Count} breakpoint(s) after CLR reboot...");
+            if (breakpointsToReapply.Count == 0)
             {
                 return;
             }
-            
-            // Collect breakpoint info to re-apply
-            var breakpointsToReapply = _breakpoints.Values.ToList();
             
             foreach (var bp in breakpointsToReapply)
             {
@@ -3549,6 +3561,10 @@ public class DebugBridgeSession : IDisposable
                     {
                         lock (_breakpointLock)
                         {
+                            if (!_breakpoints.TryGetValue(bp.Id, out var current) || !ReferenceEquals(current, bp))
+                            {
+                                continue;
+                            }
                             _activeBreakpointDefs.Add(bpDef);
                         }
                         
@@ -3574,9 +3590,14 @@ public class DebugBridgeSession : IDisposable
             }
             
             // Set all breakpoints on the device at once
-            if (_activeBreakpointDefs.Count > 0)
+            int activeCount;
+            lock (_breakpointLock)
             {
-                LogDebug($"Setting {_activeBreakpointDefs.Count} breakpoint(s) on device...");
+                activeCount = _activeBreakpointDefs.Count;
+            }
+            if (activeCount > 0)
+            {
+                LogDebug($"Setting {activeCount} breakpoint(s) on device...");
                 bool success = InstallBreakpoints();
                 LogDebug($"SetBreakpoints returned: {success}");
                 
@@ -3591,7 +3612,7 @@ public class DebugBridgeSession : IDisposable
                 }
                 else
                 {
-                    LogDebug($"Successfully re-applied {_activeBreakpointDefs.Count} breakpoint(s)");
+                    LogDebug($"Successfully re-applied {activeCount} breakpoint(s)");
                     
                     // Send breakpoint verified events
                     foreach (var bp in breakpointsToReapply.Where(b => b.Verified))
@@ -3872,7 +3893,10 @@ public class DebugBridgeSession : IDisposable
     {
         _variablesReferences.Clear();
         _frameIdMap.Clear();
-        _breakpoints.Clear();
+        lock (_breakpointLock)
+        {
+            _breakpoints.Clear();
+        }
         _nextVariablesReference = 1;
         _nextFrameId = 1;
         _nextBreakpointId = 1;
@@ -3978,9 +4002,13 @@ public class DebugBridgeSession : IDisposable
     private void RebindPendingBreakpoints(Func<bool> installBreakpoints)
     {
         var rebound = new List<BreakpointInfo>();
-        foreach (var kvp in _breakpoints)
+        List<BreakpointInfo> breakpoints;
+        lock (_breakpointLock)
         {
-            var bp = kvp.Value;
+            breakpoints = _breakpoints.Values.ToList();
+        }
+        foreach (var bp in breakpoints)
+        {
             if (!bp.Verified && bp.Source?.Path != null && bp.Line.HasValue)
             {
                 // Try to resolve this breakpoint
@@ -3997,6 +4025,10 @@ public class DebugBridgeSession : IDisposable
                     
                     lock (_breakpointLock)
                     {
+                        if (!_breakpoints.TryGetValue(bp.Id, out var current) || !ReferenceEquals(current, bp))
+                        {
+                            continue;
+                        }
                         _activeBreakpointDefs.RemoveAll(definition => definition.m_id == bp.Id);
                         _activeBreakpointDefs.Add(bpDef);
                     }

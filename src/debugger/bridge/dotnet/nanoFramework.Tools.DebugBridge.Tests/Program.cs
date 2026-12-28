@@ -38,13 +38,36 @@ var tests = new (string Name, Action Run)[]
     ("failed internal breakpoint removal is retried", FailedInternalBreakpointRemovalIsRetried),
     ("failed pending breakpoint installation stays unverified", FailedPendingBreakpointInstallationStaysUnverified),
     ("monitor waits for recovery before cancelling its replacement", MonitorWaitsForRecovery),
-    ("stale entry breakpoints report entry stops", StaleEntryBreakpointReportsEntry)
+    ("stale entry breakpoints report entry stops", StaleEntryBreakpointReportsEntry),
+    ("device assemblies are published only after staging", DeviceAssemblyReplacementIsAtomic)
 };
 
 foreach (var test in tests)
 {
     test.Run();
     Console.WriteLine($"PASS: {test.Name}");
+}
+
+static void DeviceAssemblyReplacementIsAtomic()
+{
+    using var manager = new AssemblyManager();
+    manager.RegisterDeviceAssembly("Old", new Version(1, 0), 0, 1);
+    var mismatches = new List<string>();
+    manager.AssemblyMismatchDetected += (_, e) =>
+    {
+        Assert(manager.GetAssemblyIndex("Old") == 1, "The old map must remain available during staging.");
+        Assert(manager.GetAssemblyIndex(e.DeviceAssembly.Name) == null, "A staged assembly must not be visible yet.");
+        mismatches.Add(e.DeviceAssembly.Name);
+    };
+
+    manager.ReplaceDeviceAssemblies([
+        ("New1", new Version(1, 0), 0, 2),
+        ("New2", new Version(1, 0), 0, 3)
+    ]);
+
+    Assert(mismatches.SequenceEqual(["New1", "New2"]), "Each staged assembly must still be matched.");
+    Assert(manager.GetAssemblyIndex("Old") == null && manager.GetAssemblyIndex("New1") == 2 &&
+        manager.GetAssemblyIndex("New2") == 3, "The complete new map must replace the old map.");
 }
 
 if (args.Length > 0)

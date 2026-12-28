@@ -172,6 +172,7 @@ export class NanoBridge extends EventEmitter {
             this._process.on('error', (err) => {
                 this.logError(`Failed to start bridge process: ${err.message}`);
                 this.failPendingRequests();
+                this._process = null;
                 this.emit('terminated');
             });
 
@@ -194,6 +195,7 @@ export class NanoBridge extends EventEmitter {
             this._process.on('exit', (code) => {
                 this.log(`Bridge process exited with code ${code}`);
                 this.failPendingRequests();
+                this._process = null;
                 this.emit('terminated');
             });
 

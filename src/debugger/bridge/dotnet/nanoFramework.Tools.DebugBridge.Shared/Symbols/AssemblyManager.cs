@@ -12,7 +12,7 @@ namespace nanoFramework.Tools.DebugBridge.Symbols;
 /// </summary>
 public class AssemblyManager : IDisposable
 {
-    private readonly ConcurrentDictionary<string, AssemblyInfo> _deviceAssemblies = new();
+    private ConcurrentDictionary<string, AssemblyInfo> _deviceAssemblies = new();
     private readonly ConcurrentDictionary<string, LocalAssemblyInfo> _localAssemblies = new();
     private readonly HashSet<string> _searchPaths = new();
     private bool _disposed;
@@ -86,6 +86,29 @@ public class AssemblyManager : IDisposable
         {
             RegisterDeviceAssembly(name, version, checksum, index);
         }
+    }
+
+    /// <summary>
+    /// Replace the device assembly map after all entries have been matched.
+    /// </summary>
+    public void ReplaceDeviceAssemblies(IEnumerable<(string name, Version version, uint checksum, int index)> assemblies)
+    {
+        var stagedAssemblies = new ConcurrentDictionary<string, AssemblyInfo>();
+        foreach (var (name, version, checksum, index) in assemblies)
+        {
+            var info = new AssemblyInfo
+            {
+                Name = name,
+                Version = version,
+                Checksum = checksum,
+                DeviceIndex = index,
+                LoadedFromDevice = true
+            };
+            TryMatchLocalAssembly(info);
+            stagedAssemblies[name] = info;
+        }
+
+        Interlocked.Exchange(ref _deviceAssemblies, stagedAssemblies);
     }
 
     /// <summary>
@@ -275,33 +298,34 @@ public class AssemblyManager : IDisposable
     /// <returns>Assembly index or null if not found</returns>
     public uint? GetAssemblyIndex(string name)
     {
+        var assemblies = _deviceAssemblies;
         // Try exact match first
-        if (_deviceAssemblies.TryGetValue(name, out var info))
+        if (assemblies.TryGetValue(name, out var info))
         {
             return (uint)info.DeviceIndex;
         }
         
         // Try with .exe extension
-        if (_deviceAssemblies.TryGetValue(name + ".exe", out info))
+        if (assemblies.TryGetValue(name + ".exe", out info))
         {
             return (uint)info.DeviceIndex;
         }
         
         // Try with .dll extension
-        if (_deviceAssemblies.TryGetValue(name + ".dll", out info))
+        if (assemblies.TryGetValue(name + ".dll", out info))
         {
             return (uint)info.DeviceIndex;
         }
         
         // Try without extension
         var nameWithoutExt = Path.GetFileNameWithoutExtension(name);
-        if (_deviceAssemblies.TryGetValue(nameWithoutExt, out info))
+        if (assemblies.TryGetValue(nameWithoutExt, out info))
         {
             return (uint)info.DeviceIndex;
         }
         
         // Try searching all assemblies for a partial match
-        foreach (var assembly in _deviceAssemblies.Values)
+        foreach (var assembly in assemblies.Values)
         {
             var asmNameWithoutExt = Path.GetFileNameWithoutExtension(assembly.Name);
             if (string.Equals(asmNameWithoutExt, nameWithoutExt, StringComparison.OrdinalIgnoreCase))

@@ -338,6 +338,43 @@ suite('Extension Test Suite', () => {
 		stdin.destroy();
 	});
 
+	for (const event of ['error', 'exit'] as const) {
+		test(`Clears the bridge process before reporting ${event}`, async () => {
+			const originalRunExecFile = Executor.runExecFile;
+			const originalSpawnProcess = Executor.spawnProcess;
+			const child = new ChildProcess();
+			const stdin = new PassThrough();
+			const stdout = new PassThrough();
+			Object.defineProperties(child, { stdin: { value: stdin }, stdout: { value: stdout } });
+			Executor.runExecFile = async () => ({ success: true, exitCode: 0, stdout: 'Microsoft.NETCore.App 10.0.0' });
+			Executor.spawnProcess = () => child;
+			const bridge = new NanoBridge();
+			bridge.getBridgePath = () => __filename;
+			try {
+				const initialized = bridge.initialize();
+				await new Promise<void>(resolve => setImmediate(resolve));
+				stdout.write('{"id":1,"success":true}\n');
+				assert.strictEqual(await initialized, true);
+				const pending = bridge.startExecution(true);
+				let late: Promise<boolean | undefined> | undefined;
+				bridge.on('terminated', () => { late = bridge.startExecution(true); });
+				if (event === 'error') {
+					child.emit('error', new Error('spawn failed'));
+				} else {
+					child.emit('exit', 1, null);
+				}
+				assert.strictEqual(await pending, undefined);
+				assert.ok(late);
+				assert.strictEqual(await late, undefined);
+			} finally {
+				Executor.runExecFile = originalRunExecFile;
+				Executor.spawnProcess = originalSpawnProcess;
+				stdin.destroy();
+				stdout.destroy();
+			}
+		});
+	}
+
 	test('Requests reboot only for standalone deployment, not debug deployment', async () => {
 		const bridge = new NanoBridge('deployment', 2);
 		const requests: unknown[] = [];
