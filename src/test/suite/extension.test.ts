@@ -20,6 +20,8 @@ import {
 	NanoBridge,
 	toBridgePath
 } from '../../debugger/bridge/nanoBridge';
+import { NanoDebugSession } from '../../debugger/nanoDebugSession';
+import { NanoRuntime } from '../../debugger/nanoRuntime';
 import { cleanBinFiles, deployContentFiles, deployPreviewAssemblies, deployPreviewProject, Dotnet, getPreviewMetadataTaskPath, getProjectFamily, validateNanoFrameworkBuildTarget } from '../../dotnet';
 import { ExecutionKind, Executor } from '../../executor';
 import { getLatestToolVersion, NanoDebugConfigurationProvider } from '../../extension';
@@ -229,6 +231,149 @@ suite('Extension Test Suite', () => {
 			{ command: 'removeBreakpoint', args: { breakpointId: 7 } }
 		]);
 	});
+
+	test('Reports the device thread that stopped and identifies pending breakpoints', async () => {
+		const session = new NanoDebugSession();
+		const messages: { body: Record<string, unknown> }[] = [];
+		const record = (message: { body?: unknown }) => { messages.push(message as typeof messages[0]); };
+		session.sendEvent = record;
+		session.sendResponse = record;
+		const { _runtime: runtime, setBreakPointsRequest } = session as unknown as {
+			_runtime: { _bridge: NanoBridge },
+			setBreakPointsRequest: (response: object, args: object) => Promise<void>
+		};
+
+		await setBreakPointsRequest.call(session, {}, { source: { path: '/app/Program.cs' }, lines: [12] });
+		const [breakpoint] = messages.pop()?.body.breakpoints as { id: number, verified: boolean }[];
+		assert.strictEqual(breakpoint.verified, false);
+
+		runtime._bridge.emit('breakpointValidated', { id: breakpoint.id, verified: true, line: 13 });
+		assert.deepStrictEqual(messages.pop()?.body.breakpoint, { id: breakpoint.id, verified: true, line: 13 });
+
+		runtime._bridge.emit('stopped', 'step', 7);
+		assert.deepStrictEqual(messages.pop()?.body, { reason: 'step', threadId: 7, allThreadsStopped: true });
+	});
+
+	test('Stops again when the device rejects a step', async () => {
+		const runtime = new NanoRuntime();
+		const requests: number[] = [];
+		Reflect.set(runtime, '_isRunning', true);
+		(runtime as unknown as { _bridge: NanoBridge })._bridge.stepOver = async threadId => { requests.push(threadId); return false; };
+		const stops: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+
+		await runtime.stepOver(7);
+
+		assert.deepStrictEqual(requests, [7]);
+		assert.deepStrictEqual(stops, [['pause', 7]]);
+	});
+
+	test('Does not report a rejected step after the session terminates', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		Reflect.set(runtime, '_isRunning', true);
+		let rejectStep: (result: boolean) => void = () => { throw new Error('Step was not started'); };
+		bridge.stepOver = () => new Promise(resolve => { rejectStep = resolve; });
+		const stops: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+
+		const step = runtime.stepOver(7);
+		bridge.emit('terminated');
+		rejectStep(false);
+		await step;
+
+		assert.deepStrictEqual(stops, []);
+	});
+
+	test('Does not report a stop when a step times out', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		Reflect.set(runtime, '_isRunning', true);
+		bridge.stepOver = async () => undefined;
+		const stops: unknown[][] = [];
+		const output: unknown[][] = [];
+		runtime.on('stopped', (...args) => stops.push(args));
+		runtime.on('output', (...args) => output.push(args));
+
+		await runtime.stepOver(7);
+
+		assert.deepStrictEqual(stops, []);
+		assert.match(String(output[0]?.[0]), /timed out.*state is unknown/i);
+	});
+
+	test('Does not retry a launch when the bridge gives no response', async () => {
+		const runtime = new NanoRuntime();
+		const bridge = (runtime as unknown as { _bridge: NanoBridge })._bridge;
+		bridge.initialize = async () => true;
+		bridge.connect = async () => true;
+		bridge.loadSymbols = async () => 0;
+		bridge.deploy = async () => true;
+		bridge.setExceptionHandling = async () => {};
+		let starts = 0;
+		bridge.startExecution = async () => { starts++; return undefined; };
+
+		assert.strictEqual(await runtime.start('/app'), false);
+		assert.strictEqual(starts, 1);
+	});
+
+	test('Waits for the bridge launch response without a deadline', async () => {
+		const bridge = new NanoBridge();
+		let timeout: number | null | undefined;
+		Reflect.set(bridge, 'sendCommand', async (_command: string, _args: unknown, timeoutMs: number | null) => {
+			timeout = timeoutMs;
+			return { success: true };
+		});
+
+		assert.strictEqual(await bridge.startExecution(true), true);
+		assert.strictEqual(timeout, null);
+	});
+
+	test('Completes pending launch requests when the bridge exits', async () => {
+		const bridge = new NanoBridge();
+		const stdin = new PassThrough();
+		Reflect.set(bridge, '_process', { stdin });
+		const start = bridge.startExecution(true);
+		Reflect.get(bridge, 'failPendingRequests').call(bridge);
+		assert.strictEqual(await start, undefined);
+		stdin.destroy();
+	});
+
+	for (const event of ['error', 'exit'] as const) {
+		test(`Clears the bridge process before reporting ${event}`, async () => {
+			const originalRunExecFile = Executor.runExecFile;
+			const originalSpawnProcess = Executor.spawnProcess;
+			const child = new ChildProcess();
+			const stdin = new PassThrough();
+			const stdout = new PassThrough();
+			Object.defineProperties(child, { stdin: { value: stdin }, stdout: { value: stdout } });
+			Executor.runExecFile = async () => ({ success: true, exitCode: 0, stdout: 'Microsoft.NETCore.App 10.0.0' });
+			Executor.spawnProcess = () => child;
+			const bridge = new NanoBridge();
+			bridge.getBridgePath = () => __filename;
+			try {
+				const initialized = bridge.initialize();
+				await new Promise<void>(resolve => setImmediate(resolve));
+				stdout.write('{"id":1,"success":true}\n');
+				assert.strictEqual(await initialized, true);
+				const pending = bridge.startExecution(true);
+				let late: Promise<boolean | undefined> | undefined;
+				bridge.on('terminated', () => { late = bridge.startExecution(true); });
+				if (event === 'error') {
+					child.emit('error', new Error('spawn failed'));
+				} else {
+					child.emit('exit', 1, null);
+				}
+				assert.strictEqual(await pending, undefined);
+				assert.ok(late);
+				assert.strictEqual(await late, undefined);
+			} finally {
+				Executor.runExecFile = originalRunExecFile;
+				Executor.spawnProcess = originalSpawnProcess;
+				stdin.destroy();
+				stdout.destroy();
+			}
+		});
+	}
 
 	test('Requests reboot only for standalone deployment, not debug deployment', async () => {
 		const bridge = new NanoBridge('deployment', 2);

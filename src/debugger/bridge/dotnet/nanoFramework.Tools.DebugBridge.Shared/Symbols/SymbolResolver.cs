@@ -34,6 +34,7 @@ public class SymbolResolver : IDisposable
     private readonly ConcurrentDictionary<string, IPdbReader> _loadedPdbs = new();
     private readonly ConcurrentDictionary<string, List<SequencePoint>> _sequencePointCache = new();
     private readonly ConcurrentDictionary<string, string[]?> _localVariableNamesCache = new();
+    private readonly ConcurrentDictionary<string, bool> _sourceAvailability = new();
     private string? _mainAssemblyName;
     private bool _disposed;
 
@@ -323,8 +324,12 @@ public class SymbolResolver : IDisposable
             return null;
         }
         
-        // Sort by start line to find the best match
-        candidatePoints.Sort((a, b) => a.StartLine.CompareTo(b.StartLine));
+        // Sort by start line to find the best match. A line can hold several statements: use the first to execute.
+        candidatePoints = candidatePoints
+            .OrderBy(sp => sp.StartLine)
+            .ThenBy(sp => sp.StartColumn)
+            .ThenBy(sp => sp.ILOffsetNanoCLR)
+            .ToList();
         
         Console.Error.WriteLine($"[DebugBridge] GetBreakpointLocation: Looking for line {line}, have {candidatePoints.Count} sequence points");
         Console.Error.WriteLine($"[DebugBridge] Sequence points: {string.Join(", ", candidatePoints.Select(sp => $"L{sp.StartLine}-{sp.EndLine}(IL={sp.ILOffsetNanoCLR})"))}");
@@ -380,96 +385,6 @@ public class SymbolResolver : IDisposable
         
         // No suitable sequence point found
         Console.Error.WriteLine($"[DebugBridge] GetBreakpointLocation: No suitable sequence point found for line {line}");
-        return null;
-    }
-
-    /// <summary>
-    /// Get the breakpoint location for the next source line after the given position.
-    /// Used for breakpoint-based step over to avoid rapid IL stepping.
-    /// </summary>
-    /// <param name="sourceFile">Current source file</param>
-    /// <param name="currentLine">Current line number</param>
-    /// <param name="currentMethodToken">Current method token (to handle stepping out of method)</param>
-    /// <returns>Location of next line, or null if not found</returns>
-    public BreakpointLocation? GetNextLineBreakpointLocation(string sourceFile, int currentLine, int currentMethodToken)
-    {
-        var normalizedPath = NormalizeSourcePath(sourceFile);
-        
-        // Collect all sequence points for this file from all methods
-        var candidatePoints = new List<SequencePoint>();
-        
-        foreach (var kvp in _sequencePointCache)
-        {
-            foreach (var sp in kvp.Value)
-            {
-                if (sp.SourceFile != null && NormalizeSourcePath(sp.SourceFile) == normalizedPath)
-                {
-                    candidatePoints.Add(sp);
-                }
-            }
-        }
-        
-        if (candidatePoints.Count == 0)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetNextLineBreakpointLocation: No sequence points found for {sourceFile}");
-            return null;
-        }
-        
-        // Sort by start line, then by IL offset for same line
-        candidatePoints.Sort((a, b) => 
-        {
-            int lineCompare = a.StartLine.CompareTo(b.StartLine);
-            if (lineCompare != 0) return lineCompare;
-            return a.ILOffsetNanoCLR.CompareTo(b.ILOffsetNanoCLR);
-        });
-        
-        // First, try to find a line AFTER currentLine (normal forward stepping)
-        // Note: We don't filter by method token because the device method index (e.g., 0x00010001)
-        // is different from the PDB method token (e.g., 0x06000001). For step-over, we just
-        // want the next line in the same source file - any method is fine since we'll set a 
-        // breakpoint at that location.
-        SequencePoint? nextLinePoint = null;
-        
-        foreach (var sp in candidatePoints)
-        {
-            if (sp.StartLine > currentLine)
-            {
-                nextLinePoint = sp;
-                break;
-            }
-        }
-        
-        // If no line after, look for the FIRST line in the file that's different from current
-        // This handles loops where execution goes back to an earlier line
-        if (nextLinePoint == null)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetNextLineBreakpointLocation: No line after {currentLine}, checking for earlier lines (loop scenario)");
-            foreach (var sp in candidatePoints)
-            {
-                if (sp.StartLine != currentLine && sp.StartLine > 0)
-                {
-                    nextLinePoint = sp;
-                    break;
-                }
-            }
-        }
-        
-        // If we found a next line, use it
-        if (nextLinePoint != null)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetNextLineBreakpointLocation: Found next line {nextLinePoint.StartLine} (current: {currentLine}) at IL={nextLinePoint.ILOffsetNanoCLR}, method=0x{nextLinePoint.MethodToken:X8}");
-            return new BreakpointLocation
-            {
-                AssemblyName = nextLinePoint.AssemblyName,
-                MethodToken = nextLinePoint.MethodToken,
-                ILOffset = nextLinePoint.ILOffsetNanoCLR,
-                SourceFile = sourceFile,
-                Line = nextLinePoint.StartLine,
-                Verified = true
-            };
-        }
-        
-        Console.Error.WriteLine($"[DebugBridge] GetNextLineBreakpointLocation: No next line found after line {currentLine} in {Path.GetFileName(sourceFile)}");
         return null;
     }
 
@@ -631,60 +546,13 @@ public class SymbolResolver : IDisposable
     /// <returns>Source location info, or null if not found</returns>
     public SourceLocation? GetSourceLocation(string assemblyName, uint methodToken, uint ilOffset)
     {
-        // The methodToken from the device is in format: (assembly_index << 16) | method_row
-        // e.g., 0x00010001 = assembly 1, method row 1
-        // The pdbx nanoCLR token is in format: (table_type << 24) | method_row
-        // e.g., 0x06000001 = MethodDef table (0x06), method row 1
-        // We need to convert device token to pdbx token for lookup
-        
-        // Extract method row from device token (lower 16 bits)
-        uint methodRow = methodToken & 0xFFFF;
-        // Convert to pdbx token format (MethodDef table type = 0x06)
-        uint pdbxToken = 0x06000000 | methodRow;
-        
-        // Try to find sequence points with various assembly name formats
-        List<SequencePoint>? sequencePoints = null;
-        string key;
-        
-        // Try exact name first
-        key = $"{assemblyName}::{pdbxToken:X8}";
-        if (!_sequencePointCache.TryGetValue(key, out sequencePoints))
-        {
-            // Try with .exe extension
-            key = $"{assemblyName}.exe::{pdbxToken:X8}";
-            if (!_sequencePointCache.TryGetValue(key, out sequencePoints))
-            {
-                // Try with .dll extension
-                key = $"{assemblyName}.dll::{pdbxToken:X8}";
-                if (!_sequencePointCache.TryGetValue(key, out sequencePoints))
-                {
-                    // Try without extension
-                    var nameWithoutExt = Path.GetFileNameWithoutExtension(assemblyName);
-                    key = $"{nameWithoutExt}::{pdbxToken:X8}";
-                    _sequencePointCache.TryGetValue(key, out sequencePoints);
-                }
-            }
-        }
-        
+        var sequencePoints = FindSequencePoints(assemblyName, methodToken);
         if (sequencePoints != null)
         {
-            // Find the sequence point that contains this IL offset
-            // Sequence points are sorted by IL offset, find the last one <= ilOffset
-            SequencePoint? bestMatch = null;
-            
-            foreach (var sp in sequencePoints)
-            {
-                if (sp.ILOffsetNanoCLR <= ilOffset)
-                {
-                    bestMatch = sp;
-                }
-                else
-                {
-                    break;
-                }
-            }
+            // Code before the first statement (e.g. a hidden prologue) is shown at the first statement
+            var bestMatch = sequencePoints.LastOrDefault(sp => sp.ILOffsetNanoCLR <= ilOffset) ?? sequencePoints[0];
 
-            if (bestMatch != null && bestMatch.SourceFile != null)
+            if (bestMatch.SourceFile != null)
             {
                 return new SourceLocation
                 {
@@ -782,10 +650,6 @@ public class SymbolResolver : IDisposable
             return cachedNames;
         }
         
-        // Convert device token to CLR token format for PDB lookup
-        uint methodRow = deviceMethodToken & 0xFFFF;
-        int clrToken = (int)(0x06000000 | methodRow);
-        
         // Try various name formats
         IPdbReader? pdbReader = null;
         
@@ -808,9 +672,10 @@ public class SymbolResolver : IDisposable
         }
         
         string[]? result = null;
-        if (pdbReader != null)
+        var clrToken = GetClrMethodToken(assemblyName, deviceMethodToken);
+        if (pdbReader != null && clrToken != null)
         {
-            result = pdbReader.GetLocalVariableNames(clrToken);
+            result = pdbReader.GetLocalVariableNames((int)clrToken.Value);
         }
         
         // Cache the result (even if null, to avoid repeated lookups)
@@ -820,276 +685,64 @@ public class SymbolResolver : IDisposable
     }
 
     /// <summary>
-    /// Get sequence points for a method from the PDB reader.
-    /// Used for getting IL ranges for source-level stepping.
+    /// Get the CLR metadata token of a method. The rows of the nanoFramework tables don't match the CLR ones.
     /// </summary>
-    /// <param name="assemblyName">Assembly name</param>
-    /// <param name="methodToken">Method token (CLR format 0x06XXXXXX)</param>
-    /// <returns>List of sequence points or null if not found</returns>
-    public List<PdbSequencePoint>? GetSequencePointsForMethod(string assemblyName, int methodToken)
+    private uint? GetClrMethodToken(string assemblyName, uint deviceMethodToken)
     {
-        // Try various name formats
-        IPdbReader? pdbReader = null;
-        
-        if (_loadedPdbs.TryGetValue(assemblyName, out pdbReader))
+        uint pdbxToken = 0x06000000 | (deviceMethodToken & 0xFFFF);
+
+        foreach (var name in new[] { assemblyName, assemblyName + ".exe", assemblyName + ".dll", Path.GetFileNameWithoutExtension(assemblyName) })
         {
-            // Found with exact name
+            if (_loadedSymbols.TryGetValue(name, out var pdbxFile))
+            {
+                return pdbxFile.Assembly?.Classes?
+                    .SelectMany(cls => cls.Methods ?? [])
+                    .FirstOrDefault(method => method.Token?.NanoCLR == pdbxToken)?.Token?.CLR;
+            }
         }
-        else if (_loadedPdbs.TryGetValue(assemblyName + ".exe", out pdbReader))
-        {
-            // Found with .exe extension
-        }
-        else if (_loadedPdbs.TryGetValue(assemblyName + ".dll", out pdbReader))
-        {
-            // Found with .dll extension
-        }
-        else
-        {
-            var nameWithoutExt = Path.GetFileNameWithoutExtension(assemblyName);
-            _loadedPdbs.TryGetValue(nameWithoutExt, out pdbReader);
-        }
-        
-        if (pdbReader != null)
-        {
-            return pdbReader.GetSequencePoints(methodToken);
-        }
-        
+
         return null;
     }
 
     /// <summary>
-    /// Get the IL offset for the next source line after the current position.
-    /// Used for implementing source-level step over.
+    /// Get the IL range of the statement at the given position.
     /// </summary>
     /// <param name="assemblyName">Assembly name</param>
-    /// <param name="methodToken">Device method token</param>
-    /// <param name="currentILOffset">Current nano IL offset</param>
-    /// <returns>IL offset and source line for the next line, or null if not found</returns>
-    public (uint ILOffset, int SourceLine, string? SourceFile)? GetNextSourceLine(
-        string assemblyName, uint methodToken, uint currentILOffset)
+    /// <param name="methodToken">Device method token in format (assembly_index << 16) | method_row</param>
+    /// <param name="ilOffset">nanoFramework IL offset</param>
+    /// <returns>The range in nanoFramework IL offsets, or null if there is no source for the method</returns>
+    internal StatementRange? GetStatementRange(string assemblyName, uint methodToken, uint ilOffset)
     {
-        // Try to resolve assembly name
-        string? resolvedName = null;
-        if (_loadedSymbols.ContainsKey(assemblyName))
-            resolvedName = assemblyName;
-        else if (_loadedSymbols.ContainsKey(assemblyName + ".exe"))
-            resolvedName = assemblyName + ".exe";
-        else if (_loadedSymbols.ContainsKey(assemblyName + ".dll"))
-            resolvedName = assemblyName + ".dll";
-        else
+        var sequencePoints = FindSequencePoints(assemblyName, methodToken);
+        if (sequencePoints == null)
         {
-            var nameWithoutExt = Path.GetFileNameWithoutExtension(assemblyName);
-            if (_loadedSymbols.ContainsKey(nameWithoutExt))
-                resolvedName = nameWithoutExt;
+            return null;
         }
-        
-        if (resolvedName == null) return null;
 
-        // Build the cache key for this method
+        int index = sequencePoints.FindLastIndex(sp => sp.ILOffsetNanoCLR <= ilOffset);
+        uint start = index < 0 ? 0 : sequencePoints[index].ILOffsetNanoCLR;
+        uint end = index + 1 < sequencePoints.Count ? sequencePoints[index + 1].ILOffsetNanoCLR : uint.MaxValue;
+
+        return new StatementRange(start, end, IsStatement: index >= 0);
+    }
+
+    /// <summary>
+    /// Find the sequence points, sorted by nanoFramework IL offset, of a method with source information.
+    /// </summary>
+    private List<SequencePoint>? FindSequencePoints(string assemblyName, uint methodToken)
+    {
+        // The device token is (assembly_index << 16) | method_row, the pdbx one is (MethodDef table << 24) | method_row
         uint pdbxToken = 0x06000000 | (methodToken & 0xFFFF);
-        var key = $"{resolvedName}::{pdbxToken:X8}";
-        
-        if (!_sequencePointCache.TryGetValue(key, out var sequencePoints))
+
+        foreach (var name in new[] { assemblyName, assemblyName + ".exe", assemblyName + ".dll", Path.GetFileNameWithoutExtension(assemblyName) })
         {
-            return null;
-        }
-        
-        // Find current sequence point (the one at or before current IL offset)
-        SequencePoint? currentSp = null;
-        int currentLine = 0;
-        
-        foreach (var sp in sequencePoints)
-        {
-            if (sp.ILOffsetNanoCLR <= currentILOffset && sp.SourceFile != null)
+            if (_sequencePointCache.TryGetValue($"{name}::{pdbxToken:X8}", out var sequencePoints))
             {
-                currentSp = sp;
-                currentLine = sp.StartLine;
+                return sequencePoints;
             }
         }
-        
-        if (currentSp == null)
-        {
-            return null;
-        }
-        
-        // Find the next sequence point that's on a different source line
-        foreach (var sp in sequencePoints)
-        {
-            if (sp.ILOffsetNanoCLR > currentILOffset && 
-                sp.SourceFile != null && 
-                sp.StartLine != currentLine)
-            {
-                return (sp.ILOffsetNanoCLR, sp.StartLine, sp.SourceFile);
-            }
-        }
-        
-        // No next line found in this method - return null to indicate step out needed
+
         return null;
-    }
-
-    /// <summary>
-    /// Get ALL potential next source lines for stepping. This handles loops
-    /// where execution may jump back to earlier lines.
-    /// Returns all sequence points that are on different lines than the current line.
-    /// </summary>
-    public List<(uint ILOffset, int SourceLine, string? SourceFile)> GetAllStepTargets(
-        string assemblyName, uint methodToken, uint currentILOffset)
-    {
-        var result = new List<(uint ILOffset, int SourceLine, string? SourceFile)>();
-        
-        // Try to resolve assembly name
-        string? resolvedName = null;
-        if (_loadedSymbols.ContainsKey(assemblyName))
-            resolvedName = assemblyName;
-        else if (_loadedSymbols.ContainsKey(assemblyName + ".exe"))
-            resolvedName = assemblyName + ".exe";
-        else if (_loadedSymbols.ContainsKey(assemblyName + ".dll"))
-            resolvedName = assemblyName + ".dll";
-        else
-        {
-            var nameWithoutExt = Path.GetFileNameWithoutExtension(assemblyName);
-            if (_loadedSymbols.ContainsKey(nameWithoutExt))
-                resolvedName = nameWithoutExt;
-        }
-        
-        if (resolvedName == null) return result;
-
-        // Build the cache key for this method
-        uint pdbxToken = 0x06000000 | (methodToken & 0xFFFF);
-        var key = $"{resolvedName}::{pdbxToken:X8}";
-        
-        if (!_sequencePointCache.TryGetValue(key, out var sequencePoints))
-        {
-            return result;
-        }
-        
-        // Find current line
-        int currentLine = 0;
-        foreach (var sp in sequencePoints)
-        {
-            if (sp.ILOffsetNanoCLR <= currentILOffset && sp.SourceFile != null)
-            {
-                currentLine = sp.StartLine;
-            }
-        }
-        
-        if (currentLine == 0) return result;
-        
-        // Collect all sequence points on different lines
-        var seenLines = new HashSet<int> { currentLine };
-        
-        foreach (var sp in sequencePoints)
-        {
-            if (sp.SourceFile != null && !seenLines.Contains(sp.StartLine))
-            {
-                result.Add((sp.ILOffsetNanoCLR, sp.StartLine, sp.SourceFile));
-                seenLines.Add(sp.StartLine);
-            }
-        }
-        
-        return result;
-    }
-
-    /// <summary>
-    /// Get the IL range (in nanoFramework IL offsets) that contains the current IP.
-    /// Used for range-based stepping where the device steps until IP exits the range.
-    /// </summary>
-    /// <param name="assemblyName">Assembly name</param>
-    /// <param name="methodToken">Device method token</param>
-    /// <param name="currentNanoIP">Current IP in nanoFramework IL offset</param>
-    /// <returns>IL range (start, end) in nanoFramework IL offsets, or null if not found</returns>
-    public (uint startNanoIL, uint endNanoIL)? GetILRangeForStepOver(
-        string assemblyName, uint methodToken, uint currentNanoIP)
-    {
-        // Try to resolve assembly name
-        string? resolvedName = null;
-        if (_loadedSymbols.ContainsKey(assemblyName))
-            resolvedName = assemblyName;
-        else if (_loadedSymbols.ContainsKey(assemblyName + ".exe"))
-            resolvedName = assemblyName + ".exe";
-        else if (_loadedSymbols.ContainsKey(assemblyName + ".dll"))
-            resolvedName = assemblyName + ".dll";
-        else
-        {
-            var nameWithoutExt = Path.GetFileNameWithoutExtension(assemblyName);
-            if (_loadedSymbols.ContainsKey(nameWithoutExt))
-                resolvedName = nameWithoutExt;
-        }
-        
-        if (resolvedName == null)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetILRangeForStepOver: Assembly not found: {assemblyName}");
-            return null;
-        }
-
-        // Build the cache key for this method
-        uint pdbxToken = 0x06000000 | (methodToken & 0xFFFF);
-        var key = $"{resolvedName}::{pdbxToken:X8}";
-        
-        if (!_sequencePointCache.TryGetValue(key, out var sequencePoints) || sequencePoints.Count == 0)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetILRangeForStepOver: No sequence points for method 0x{methodToken:X8}");
-            return null;
-        }
-        
-        // Sort by IL offset (should already be sorted but ensure it)
-        var sortedPoints = sequencePoints.OrderBy(sp => sp.ILOffsetNanoCLR).ToList();
-        
-        // First, find which SOURCE LINE the current IP is on
-        int currentLine = -1;
-        for (int i = 0; i < sortedPoints.Count; i++)
-        {
-            var sp = sortedPoints[i];
-            uint nextOffset = (i + 1 < sortedPoints.Count) ? sortedPoints[i + 1].ILOffsetNanoCLR : uint.MaxValue;
-            
-            if (sp.ILOffsetNanoCLR <= currentNanoIP && currentNanoIP < nextOffset)
-            {
-                currentLine = sp.StartLine;
-                break;
-            }
-        }
-        
-        if (currentLine < 0)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetILRangeForStepOver: Could not find sequence point containing NanoIP 0x{currentNanoIP:X4}");
-            return null;
-        }
-        
-        // Now find the FULL IL range for this source line
-        // The range should cover ALL sequence points on this line
-        // so stepping stops only when we reach a DIFFERENT line
-        uint lineStartIL = uint.MaxValue;
-        uint lineEndIL = 0;
-        
-        for (int i = 0; i < sortedPoints.Count; i++)
-        {
-            var sp = sortedPoints[i];
-            
-            if (sp.StartLine == currentLine)
-            {
-                // This sequence point is on the current line
-                if (sp.ILOffsetNanoCLR < lineStartIL)
-                {
-                    lineStartIL = sp.ILOffsetNanoCLR;
-                }
-                
-                // The end of this sequence point's range is the start of the next SP
-                uint spEnd = (i + 1 < sortedPoints.Count) ? sortedPoints[i + 1].ILOffsetNanoCLR : uint.MaxValue;
-                if (spEnd > lineEndIL)
-                {
-                    lineEndIL = spEnd;
-                }
-            }
-        }
-        
-        if (lineStartIL == uint.MaxValue)
-        {
-            Console.Error.WriteLine($"[DebugBridge] GetILRangeForStepOver: Could not find IL range for line {currentLine}");
-            return null;
-        }
-        
-        Console.Error.WriteLine($"[DebugBridge] GetILRangeForStepOver: NanoIP 0x{currentNanoIP:X4} is on line {currentLine}, full line range: [0x{lineStartIL:X4}, 0x{lineEndIL:X4})");
-        return (lineStartIL, lineEndIL);
     }
 
     /// <summary>
@@ -1220,6 +873,35 @@ public class SymbolResolver : IDisposable
         _loadedSymbols.Clear();
         _sequencePointCache.Clear();
         _localVariableNamesCache.Clear();
+        _sourceAvailability.Clear();
+    }
+
+    private bool IsSourceAvailable(string? path)
+        => !string.IsNullOrEmpty(path) && _sourceAvailability.GetOrAdd(path, static source =>
+        {
+            bool available = File.Exists(ToLocalPath(source, OperatingSystem.IsWindows()));
+            if (!available)
+            {
+                Console.Error.WriteLine($"[DebugBridge] Source file not available, its code won't be debugged: {source}");
+            }
+            return available;
+        });
+
+    /// <summary>
+    /// Convert the path of a source file built on the other side of the Windows/WSL boundary
+    /// </summary>
+    internal static string ToLocalPath(string path, bool isWindows)
+    {
+        if (isWindows)
+        {
+            return path.StartsWith("/mnt/", StringComparison.Ordinal) && path.Length > 6 && char.IsAsciiLetter(path[5]) && path[6] == '/'
+                ? $"{path[5]}:{path[6..]}"
+                : path;
+        }
+
+        return path.Length > 2 && char.IsAsciiLetter(path[0]) && path[1] == ':'
+            ? $"/mnt/{char.ToLowerInvariant(path[0])}{path[2..].Replace('\\', '/')}"
+            : path;
     }
 
     private void BuildSequencePointCache(PdbxFile pdbxFile, IPdbReader? pdbReader)
@@ -1240,64 +922,44 @@ public class SymbolResolver : IDisposable
                 // Collect method names for logging
                 methodNames.Add($"{cls.Name}::{method.Name}");
                 
-                if (method.ILMap == null || method.ILMap.Length == 0)
+                if (method.Token == null)
                 {
                     continue;
                 }
 
-                var key = $"{assemblyName}::{method.Token?.NanoCLR:X8}";
-                var sequencePoints = new List<SequencePoint>();
-
-                // Get PDB sequence points for source info if available
-                List<PdbSequencePoint>? pdbSequencePoints = null;
-                if (pdbReader != null && method.Token?.CLR != null)
+                // The CLR token in the pdbx is the metadata token used in the PDB
+                // NuGet packages can include PDBs that reference sources only available where they were built
+                var pdbSequencePoints = pdbReader?.GetSequencePoints((int)method.Token.CLR)?
+                    .Where(pdbSp => IsSourceAvailable(pdbSp.DocumentPath))
+                    .ToList();
+                if (pdbSequencePoints == null || pdbSequencePoints.Count == 0)
                 {
-                    // CLR token in pdbx is the metadata token used in PDB
-                    pdbSequencePoints = pdbReader.GetSequencePoints((int)method.Token.CLR);
-                    if (pdbSequencePoints != null && pdbSequencePoints.Count > 0)
-                    {
-                        methodsWithSymbols++;
-                    }
-                    else
-                    {
-                        methodsWithoutSymbols++;
-                    }
+                    methodsWithoutSymbols++;
+                    continue;
                 }
+                methodsWithSymbols++;
 
-                // Build sequence points from IL map, correlating with PDB data
-                bool hasSourceInfo = false;
-                foreach (var il in method.ILMap)
-                {
-                    var sp = new SequencePoint
+                // The statements come from the PDB. The IL map only lists the offsets where the nanoFramework IL
+                // diverges from the CLR one (it's empty when they are identical), these aren't statement boundaries.
+                var key = $"{assemblyName}::{method.Token.NanoCLR:X8}";
+                var sequencePoints = pdbSequencePoints
+                    .Select(pdbSp => new SequencePoint
                     {
                         AssemblyName = assemblyName,
                         MethodName = method.Name,
-                        MethodToken = method.Token?.NanoCLR ?? 0,
-                        ILOffsetCLR = il.CLR,
-                        ILOffsetNanoCLR = il.NanoCLR
-                    };
-
-                    // Try to find source info from PDB
-                    if (pdbSequencePoints != null)
-                    {
-                        // Find the PDB sequence point that matches this CLR IL offset
-                        var pdbSp = FindPdbSequencePointForOffset(pdbSequencePoints, (int)il.CLR);
-                        if (pdbSp != null)
-                        {
-                            sp.SourceFile = pdbSp.DocumentPath;
-                            sp.StartLine = pdbSp.StartLine;
-                            sp.StartColumn = pdbSp.StartColumn;
-                            sp.EndLine = pdbSp.EndLine;
-                            sp.EndColumn = pdbSp.EndColumn;
-                            hasSourceInfo = true;
-                        }
-                    }
-
-                    sequencePoints.Add(sp);
-                }
+                        MethodToken = method.Token.NanoCLR,
+                        ILOffsetCLR = (uint)pdbSp.ILOffset,
+                        ILOffsetNanoCLR = method.GetNanoILFromCLRIL((uint)pdbSp.ILOffset),
+                        SourceFile = pdbSp.DocumentPath,
+                        StartLine = pdbSp.StartLine,
+                        StartColumn = pdbSp.StartColumn,
+                        EndLine = pdbSp.EndLine,
+                        EndColumn = pdbSp.EndColumn
+                    })
+                    .ToList();
 
                 // Log first method with source info for debugging
-                if (hasSourceInfo && methodsWithSymbols == 1)
+                if (methodsWithSymbols == 1)
                 {
                     var firstSp = sequencePoints.FirstOrDefault(s => s.SourceFile != null);
                     if (firstSp != null)
@@ -1323,29 +985,6 @@ public class SymbolResolver : IDisposable
         
         // Log all method names to help debug Main method detection
         Console.Error.WriteLine($"[DebugBridge] {assemblyName} methods: {string.Join(", ", methodNames.Take(20))}{(methodNames.Count > 20 ? "..." : "")}");
-    }
-
-    /// <summary>
-    /// Find the PDB sequence point that matches a CLR IL offset
-    /// </summary>
-    private PdbSequencePoint? FindPdbSequencePointForOffset(List<PdbSequencePoint> points, int clrOffset)
-    {
-        // Find the last sequence point with offset <= clrOffset
-        PdbSequencePoint? best = null;
-        
-        foreach (var sp in points)
-        {
-            if (sp.ILOffset <= clrOffset)
-            {
-                best = sp;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        return best;
     }
 
     public void Dispose()
@@ -1396,6 +1035,12 @@ public class BreakpointLocation
     public int Line { get; set; }
     public bool Verified { get; set; }
 }
+
+/// <summary>
+/// The IL range [Start, End) of a statement, in nanoFramework IL offsets.
+/// </summary>
+/// <param name="IsStatement">False for the hidden code before the first statement of a method.</param>
+internal readonly record struct StatementRange(uint Start, uint End, bool IsStatement);
 
 /// <summary>
 /// Information about a source location

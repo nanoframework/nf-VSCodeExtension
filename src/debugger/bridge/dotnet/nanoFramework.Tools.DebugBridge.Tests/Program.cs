@@ -1,10 +1,14 @@
 using System.Text;
 using System.Text.Json;
+using System.Reflection;
 using nanoFramework.Tools.Debugger;
 using nanoFramework.Tools.Debugger.Compatibility;
 using nanoFramework.Tools.DebugBridge;
+using nanoFramework.Tools.DebugBridge.Protocol;
+using nanoFramework.Tools.DebugBridge.Stepping;
 using nanoFramework.Tools.DebugBridge.Symbols;
 using nanoFramework.Tools.DebugBridge.Commands;
+using BreakpointDef = nanoFramework.Tools.Debugger.WireProtocol.Commands.Debugging_Execution_BreakpointDef;
 
 var tests = new (string Name, Action Run)[]
 {
@@ -23,13 +27,47 @@ var tests = new (string Name, Action Run)[]
     ("wait for debugger across reboot retries", WaitForDebuggerRetries),
     ("confirmed reboot retry and reset fallback", ConfirmedRebootRetryAndFallback),
     ("unconfirmed reboot never reports success", UnconfirmedReboot),
-    ("reboot communication failures are reported and retried", RebootCommunicationFailures)
+    ("reboot communication failures are reported and retried", RebootCommunicationFailures),
+    ("statements come from the PDB, mapped to nanoFramework IL", StatementMapping),
+    ("sources built across the Windows/WSL boundary are found", SourcePathsAcrossWsl),
+    ("step over stops at the start of the next statement", StepOverStopsAtStatements),
+    ("step in skips calls without source", StepInSkipsLibraryCalls),
+    ("step out stops in the first caller with source", StepOutStopsInCallerWithSource),
+    ("steps use the executing user frame", StepsUseExecutingUserFrame),
+    ("breakpoints and thread exit end a step", BreakpointAndThreadExitEndStep),
+    ("failed internal breakpoint removal is retried", FailedInternalBreakpointRemovalIsRetried),
+    ("failed pending breakpoint installation stays unverified", FailedPendingBreakpointInstallationStaysUnverified),
+    ("monitor waits for recovery before cancelling its replacement", MonitorWaitsForRecovery),
+    ("stale entry breakpoints report entry stops", StaleEntryBreakpointReportsEntry),
+    ("device assemblies are published only after staging", DeviceAssemblyReplacementIsAtomic)
 };
 
 foreach (var test in tests)
 {
     test.Run();
     Console.WriteLine($"PASS: {test.Name}");
+}
+
+static void DeviceAssemblyReplacementIsAtomic()
+{
+    using var manager = new AssemblyManager();
+    manager.RegisterDeviceAssembly("Old", new Version(1, 0), 0, 1);
+    var mismatches = new List<string>();
+    manager.AssemblyMismatchDetected += (_, e) =>
+    {
+        Assert(manager.GetAssemblyIndex("Old") == 1, "The old map must remain available during staging.");
+        Assert(manager.GetAssemblyIndex(e.DeviceAssembly.Name) == null, "A staged assembly must not be visible yet.");
+        mismatches.Add(e.DeviceAssembly.Name);
+    };
+
+    manager.ReplaceDeviceAssemblies([
+        ("New1", new Version(1, 0), 0, 2),
+        ("New2", new Version(1, 0), 0, 3)
+    ]);
+
+    Assert(mismatches.SequenceEqual(["New1", "New2"]), "Each staged assembly must still be matched.");
+    Assert(manager.GetAssemblyIndex("Old") == null && manager.GetAssemblyIndex("New1") == 2 &&
+        manager.GetAssemblyIndex("New2") == 3, "The complete new map must replace the old map.");
 }
 
 if (args.Length > 0)
@@ -50,6 +88,132 @@ static void CompatibleNativeAssembly()
         PeFormat.V2);
 
     Assert(result.IsCompatible, result.FormatMessage());
+}
+
+static void MonitorWaitsForRecovery()
+{
+    using var session = new DebugBridgeSession();
+    var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    var recovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var replacement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var cts = new CancellationTokenSource();
+    using var registration = cts.Token.Register(() => replacement.TrySetResult());
+    typeof(DebugBridgeSession).GetField("_rebootRecovery", fields)!.SetValue(session, recovery.Task);
+    typeof(DebugBridgeSession).GetField("_executionMonitor", fields)!.SetValue(session, replacement.Task);
+    typeof(DebugBridgeSession).GetField("_executionMonitorCts", fields)!.SetValue(session, cts);
+
+    var stop = (Task)typeof(DebugBridgeSession).GetMethod("StopExecutionMonitor", fields)!.Invoke(session, [true])!;
+    Assert(!stop.IsCompleted && !cts.IsCancellationRequested, "Recovery must finish before the replacement is cancelled.");
+    recovery.SetResult();
+    Assert(stop.Wait(TimeSpan.FromSeconds(5)) && cts.IsCancellationRequested,
+        "The replacement monitor must be cancelled after recovery completes.");
+}
+
+static void StaleEntryBreakpointReportsEntry()
+{
+    using var session = new DebugBridgeSession();
+    var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    typeof(DebugBridgeSession).GetField("_internalBreakpointDef", fields)!.SetValue(session, new BreakpointDef { m_id = -2 });
+    var dirty = typeof(DebugBridgeSession).GetField("_internalBreakpointDirty", fields)!;
+    var stops = new List<StoppedEventBody>();
+    session.OnEvent += (_, evt) =>
+    {
+        if (evt.Body is StoppedEventBody body) stops.Add(body);
+    };
+    var report = typeof(DebugBridgeSession).GetMethod("ReportMonitorStop", fields)!;
+    report.Invoke(session, [new List<BreakpointDef> { new() { m_id = -2, m_pid = 7 } }]);
+    Assert(stops.Count == 1 && stops[0].Reason == "entry" && stops[0].ThreadId == 7,
+        "A stale entry breakpoint must report an entry stop.");
+    Assert((bool)dirty.GetValue(session)!, "Failed entry breakpoint removal must remain pending.");
+
+    report.Invoke(session, [new List<BreakpointDef> { new() { m_id = -2 }, new() { m_id = 4, m_pid = 8 } }]);
+    Assert(stops.Count == 2 && stops[1].Reason == "breakpoint" && stops[1].HitBreakpointIds!.SequenceEqual([4]),
+        "A user breakpoint must take priority over an entry breakpoint.");
+}
+
+static void FailedInternalBreakpointRemovalIsRetried()
+{
+    using var session = new DebugBridgeSession();
+    var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    var method = typeof(DebugBridgeSession).GetMethod("SetInternalBreakpoint", fields)!;
+    var definitionField = typeof(DebugBridgeSession).GetField("_internalBreakpointDef", fields)!;
+    var dirtyField = typeof(DebugBridgeSession).GetField("_internalBreakpointDirty", fields)!;
+
+    bool Set(BreakpointDef? definition) => (bool)method.Invoke(session, [definition])!;
+    void AssertPendingRemoval() => Assert(definitionField.GetValue(session) == null && (bool)dirtyField.GetValue(session)!,
+        "A failed removal must clear the definition and leave it dirty.");
+    Assert(Set(null), "Clearing an already-empty breakpoint list should succeed.");
+    Assert(!Set(new BreakpointDef()), "Installation without a device must fail.");
+    Assert(!Set(null), "The failed installation must be cleared on the device.");
+    AssertPendingRemoval();
+    Assert(!Set(null), "A failed removal must be retried, not treated as successful.");
+    AssertPendingRemoval();
+}
+
+static void FailedPendingBreakpointInstallationStaysUnverified()
+{
+    var method = typeof(SymbolSample).GetMethod(nameof(SymbolSample.Run))!;
+    var assemblyPath = typeof(SymbolSample).Assembly.Location;
+    var directory = Directory.CreateTempSubdirectory().FullName;
+    try
+    {
+        File.Copy(Path.ChangeExtension(assemblyPath, ".pdb"), Path.Combine(directory, "Sample.pdb"));
+        using var pdb = new PortablePdbReader();
+        Assert(pdb.Load(Path.Combine(directory, "Sample.pdb")), "Could not load the sample PDB.");
+        var point = pdb.GetSequencePoints(method.MetadataToken)!.First();
+        var pdbxPath = Path.Combine(directory, "Sample.pdbx");
+        File.WriteAllText(pdbxPath, $$$"""
+            {"Assembly":{"FileName":"Sample.exe","Version":"1.0.0.0","Classes":[{"Name":"SymbolSample","Methods":[
+            {"Name":"Run","Token":{"CLR":"{{{method.MetadataToken:X8}}}","NanoCLR":"06000005"},"ILMap":[]}]}]}}
+            """);
+
+        using var session = new DebugBridgeSession();
+        session.GetAssemblyManager().RegisterDeviceAssembly("Sample", new Version(1, 0), 0, 1);
+        var breakpoint = new BreakpointInfo
+        {
+            Id = 7,
+            Line = point.StartLine,
+            Source = new SourceInfo { Path = point.DocumentPath }
+        };
+        var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var breakpoints = (Dictionary<int, BreakpointInfo>)typeof(DebugBridgeSession).GetField("_breakpoints", fields)!.GetValue(session)!;
+        breakpoints.Add(breakpoint.Id, breakpoint);
+        breakpoints.Add(8, new BreakpointInfo
+        {
+            Id = 8,
+            Line = point.StartLine,
+            Source = new SourceInfo { Path = point.DocumentPath }
+        });
+        var events = new List<(int Id, bool Verified, string? Message)>();
+        session.OnEvent += (_, evt) =>
+        {
+            if (evt.Body is BreakpointEventBody { Breakpoint: { } bp })
+            {
+                events.Add((bp.Id, bp.Verified, bp.Message));
+            }
+        };
+
+        Assert(session.LoadSymbols(pdbxPath), "Could not load the sample symbols.");
+        var rebind = typeof(DebugBridgeSession).GetMethod("RebindPendingBreakpoints", fields, [typeof(Func<bool>)])!;
+        int installations = 0;
+        rebind.Invoke(session, [new Func<bool>(() => { installations++; return false; })]);
+
+        Assert(events.Count == 4 && events.All(evt => !evt.Verified && evt.Message == "Failed to set breakpoint on device")
+            && events.Count(evt => evt.Id == 7) == 2 && events.Count(evt => evt.Id == 8) == 2,
+            "Each failed batch installation must report both breakpoints as unverified.");
+        var definitions = (List<BreakpointDef>)typeof(DebugBridgeSession).GetField("_activeBreakpointDefs", fields)!.GetValue(session)!;
+        Assert(definitions.Count == 2, "Retrying pending breakpoints must not duplicate their device definitions.");
+
+        rebind.Invoke(session, [new Func<bool>(() => { installations++; return true; })]);
+        Assert(installations == 2, "Each rebind must install all pending definitions once.");
+        Assert(events.Count == 6 && events.Skip(4).All(evt => evt.Verified && evt.Message == null)
+            && events.Skip(4).Select(evt => evt.Id).Order().SequenceEqual([7, 8]),
+            "A successful retry must report both installed breakpoints as verified.");
+    }
+    finally
+    {
+        Directory.Delete(directory, true);
+    }
 }
 
 static void StandaloneDeployRebootOption()
@@ -92,6 +256,146 @@ static void StandaloneCommandsRejectUnspecifiedDevices()
         Console.SetError(originalError);
         Console.SetOut(originalOutput);
     }
+}
+
+static void StatementMapping()
+{
+    const uint nanoToken = 0x06000005;
+    var method = typeof(SymbolSample).GetMethod(nameof(SymbolSample.Run))!;
+    var assemblyPath = typeof(SymbolSample).Assembly.Location;
+    var directory = Directory.CreateTempSubdirectory().FullName;
+    try
+    {
+        File.Copy(Path.ChangeExtension(assemblyPath, ".pdb"), Path.Combine(directory, "Sample.pdb"));
+        using var pdb = new PortablePdbReader();
+        Assert(pdb.Load(Path.Combine(directory, "Sample.pdb")), "Could not load the PDB of the tests.");
+        var points = pdb.GetSequencePoints(method.MetadataToken)!;
+        Assert(points.Count >= 4, $"Expected several statements, found {points.Count}.");
+
+        // The nanoFramework IL gets 2 bytes shorter in the middle of the second statement
+        uint divergence = (uint)points[1].ILOffset + 1;
+        foreach (var ilMap in new[] { "", $$$"""{"Token":{"CLR":"{{{divergence:X8}}}","NanoCLR":"{{{divergence - 2:X8}}}"}}""" })
+        {
+            File.WriteAllText(Path.Combine(directory, "Sample.pdbx"), $$$"""
+                {"Assembly":{"FileName":"Sample.exe","Version":"1.0.0.0","Classes":[{"Name":"SymbolSample","Methods":[
+                {"Name":"Run","Token":{"CLR":"{{{method.MetadataToken:X8}}}","NanoCLR":"{{{nanoToken:X8}}}"},"ILMap":[{{{ilMap}}}]}]}]}}
+                """);
+            using var resolver = new SymbolResolver();
+            Assert(resolver.LoadSymbols(Path.Combine(directory, "Sample.pdbx")), "Could not load the sample symbols.");
+
+            for (int i = 0; i < points.Count; i++)
+            {
+                uint expected = (uint)points[i].ILOffset - (i > 1 && ilMap.Length > 0 ? 2u : 0);
+                var location = resolver.GetBreakpointLocation(points[i].DocumentPath!, points[i].StartLine);
+                Assert(location?.ILOffset == expected && location.MethodToken == nanoToken,
+                    $"Line {points[i].StartLine}: expected IL offset {expected}, found {location?.ILOffset}.");
+                Assert(resolver.GetStatementRange("Sample", 0x00020005, expected)?.Start == expected,
+                    $"Line {points[i].StartLine}: wrong statement range.");
+            }
+
+            // The CLR and nanoFramework rows of a method are different
+            Assert(resolver.GetLocalVariableNames("Sample", 0x00020005)?.Contains("doubled") == true, "Wrong local names.");
+        }
+    }
+    finally
+    {
+        Directory.Delete(directory, true);
+    }
+}
+
+static void SourcePathsAcrossWsl()
+{
+    foreach (var (path, isWindows, expected) in new[]
+    {
+        ("/mnt/c/App/Program.cs", true, "c:/App/Program.cs"),
+        (@"C:\App\Program.cs", true, @"C:\App\Program.cs"),
+        (@"C:\App\Program.cs", false, "/mnt/c/App/Program.cs"),
+        ("/mnt/c/App/Program.cs", false, "/mnt/c/App/Program.cs"),
+        ("/home/me/App/Program.cs", true, "/home/me/App/Program.cs")
+    })
+    {
+        var result = SymbolResolver.ToLocalPath(path, isWindows);
+        Assert(result == expected, $"{path}: expected {expected}, found {result}.");
+    }
+}
+
+// Method 1 is user code with statements at 0, 10, 20 and 30, method 2 is library code and method 3 is user code
+// with hidden code before its first statement.
+static StatementRange? GetTestStatement(StepFrame frame) => frame.MethodToken switch
+{
+    1 => new StatementRange(Math.Min(frame.IP / 10, 3) * 10, frame.IP < 30 ? (frame.IP / 10 + 1) * 10 : uint.MaxValue, true),
+    3 => frame.IP < 5 ? new StatementRange(0, 5, false) : new StatementRange(5, uint.MaxValue, true),
+    _ => null
+};
+
+static BreakpointDef StepHit(ushort flags = BreakpointDef.c_STEP_OVER)
+    => new() { m_id = SourceStepper.StepBreakpointId, m_flags = flags, m_pid = 7 };
+
+static void AssertDefinition(SourceStepper stepper, int flags, uint depth, uint start, uint end)
+{
+    var definition = stepper.Definition;
+    Assert(definition.m_flags == (flags | BreakpointDef.c_STEP_OUT | BreakpointDef.c_THREAD_TERMINATED), $"Unexpected flags 0x{definition.m_flags:X}.");
+    Assert(definition.m_pid == 7 && definition.m_depth == depth, $"Unexpected thread {definition.m_pid} or depth {definition.m_depth}.");
+    Assert(definition.m_IPStart == start && definition.m_IPEnd == end, $"Unexpected range [{definition.m_IPStart}, {definition.m_IPEnd}).");
+}
+
+static void StepOverStopsAtStatements()
+{
+    var stepper = new SourceStepper(7, StepKind.Over, [new(1, 10)], GetTestStatement);
+    AssertDefinition(stepper, BreakpointDef.c_STEP_OVER, 0, 10, 20);
+
+    // A jump to the middle of a statement isn't the start of a line
+    Assert(stepper.OnStopped([StepHit()], [new(1, 24)]) == StepOutcome.Continue, "Stopped in the middle of a statement.");
+    AssertDefinition(stepper, BreakpointDef.c_STEP_OVER, 0, 20, 30);
+
+    // Loops go backwards
+    Assert(stepper.OnStopped([StepHit()], [new(1, 0)]) == StepOutcome.Completed, "Didn't stop at the start of a statement.");
+
+    // Returning to the middle of the calling statement is where the user expects to land
+    stepper = new SourceStepper(7, StepKind.Over, [new(1, 14), new(1, 30)], GetTestStatement);
+    Assert(stepper.OnStopped([StepHit(BreakpointDef.c_STEP_OUT)], [new(1, 15)]) == StepOutcome.Completed, "Didn't stop in the caller.");
+}
+
+static void StepInSkipsLibraryCalls()
+{
+    var stepper = new SourceStepper(7, StepKind.In, [new(1, 10)], GetTestStatement);
+    const int stepIn = BreakpointDef.c_STEP_IN | BreakpointDef.c_STEP_OVER;
+    AssertDefinition(stepper, stepIn, 0, 10, 20);
+
+    Assert(stepper.OnStopped([StepHit(BreakpointDef.c_STEP_IN)], [new(1, 12), new(2, 0)]) == StepOutcome.Continue, "Stopped without source.");
+    AssertDefinition(stepper, 0, 1, 0, 0);
+
+    // The rest of the statement can still call user code
+    Assert(stepper.OnStopped([StepHit(BreakpointDef.c_STEP_OUT)], [new(1, 15)]) == StepOutcome.Continue, "Stopped after a library call.");
+    AssertDefinition(stepper, stepIn, 0, 10, 20);
+
+    Assert(stepper.OnStopped([StepHit(BreakpointDef.c_STEP_IN)], [new(1, 16), new(3, 0)]) == StepOutcome.Continue, "Stopped in hidden code.");
+    AssertDefinition(stepper, BreakpointDef.c_STEP_OVER, 1, 0, 5);
+    Assert(stepper.OnStopped([StepHit()], [new(1, 16), new(3, 5)]) == StepOutcome.Completed, "Didn't stop at the first statement.");
+}
+
+static void StepOutStopsInCallerWithSource()
+{
+    var stepper = new SourceStepper(7, StepKind.Out, [new(1, 14), new(2, 8), new(3, 5)], GetTestStatement);
+    AssertDefinition(stepper, 0, 2, 0, 0);
+    Assert(stepper.OnStopped([StepHit(BreakpointDef.c_STEP_OUT)], [new(1, 14), new(2, 9)]) == StepOutcome.Continue, "Stopped without source.");
+    AssertDefinition(stepper, 0, 1, 0, 0);
+    Assert(stepper.OnStopped([StepHit(BreakpointDef.c_STEP_OUT)], [new(1, 15)]) == StepOutcome.Completed, "Didn't stop in the caller.");
+}
+
+static void StepsUseExecutingUserFrame()
+{
+    // The oldest frame is the first one, and the thread is paused inside a library call
+    var stepper = new SourceStepper(7, StepKind.Over, [new(1, 14), new(1, 24), new(2, 3)], GetTestStatement);
+    AssertDefinition(stepper, BreakpointDef.c_STEP_OVER, 1, 20, 30);
+}
+
+static void BreakpointAndThreadExitEndStep()
+{
+    SourceStepper Create() => new(7, StepKind.Over, [new(1, 10)], GetTestStatement);
+    var userHit = new BreakpointDef { m_id = 4, m_flags = BreakpointDef.c_HARD, m_pid = 7 };
+    Assert(Create().OnStopped([StepHit(), userHit], [new(1, 24)]) == StepOutcome.Breakpoint, "Missed a user breakpoint.");
+    Assert(Create().OnStopped([StepHit(BreakpointDef.c_THREAD_TERMINATED)], []) == StepOutcome.ThreadExited, "Missed the thread exit.");
 }
 
 static void ConfirmedRebootRetryAndFallback()
@@ -384,4 +688,15 @@ sealed class TemporaryImage(string name) : IDisposable
     public string Name { get; } = name;
 
     public void Dispose() => File.Delete(Name);
+}
+
+internal static class SymbolSample
+{
+    public static int Run(int value)
+    {
+        int doubled = value * 2;
+        int result = doubled + Environment.ProcessorCount;
+        Console.WriteLine(result);
+        return result;
+    }
 }
