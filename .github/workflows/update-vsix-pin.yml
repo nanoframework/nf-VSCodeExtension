@@ -28,16 +28,11 @@ jobs:
         run: ./scripts/update-vsix-pin.ps1
 
       - name: Create or update the VSIX bump pull request
-        uses: peter-evans/create-pull-request@v7
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          base: main
-          branch: automation/update-vsix-pin
-          delete-branch: true
-          add-paths: scripts/build.ps1
-          commit-message: Bump nanoFramework VSIX to v${{ steps.update.outputs.version }}
-          title: Bump nanoFramework VSIX to v${{ steps.update.outputs.version }}
-          body: |
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.update.outputs.version }}
+          PR_BODY: |
             ## Description
             <!--- Describe your changes in detail -->
             <!--- Bulleted list. Full sentences. Ending with a dot. -->
@@ -79,3 +74,54 @@ jobs:
             - [ ] I have read the [CONTRIBUTING](https://github.com/nanoframework/.github/blob/main/CONTRIBUTING.md) document.
             - [ ] I have tested everything locally and all new and existing tests passed (only if there are changes in source code).
             - [ ] I have added new tests to cover my changes.
+        run: |
+          set -euo pipefail
+
+          branch="automation/update-vsix-pin"
+          ref="refs/heads/$branch"
+          title="Bump nanoFramework VSIX to v$VERSION"
+          remote_sha="$(git ls-remote --heads origin "$ref" | cut -f1)"
+
+          git add -- scripts/build.ps1
+          if git diff --cached --quiet -- scripts/build.ps1; then
+            if [[ -n "$remote_sha" ]]; then
+              git push --force-with-lease="$ref:$remote_sha" origin ":$ref"
+            fi
+            echo "The VSIX pin is already current."
+            exit 0
+          else
+            status=$?
+            if [[ "$status" -ne 1 ]]; then
+              exit "$status"
+            fi
+          fi
+
+          push_update=true
+          if [[ -n "$remote_sha" ]]; then
+            git fetch --no-tags origin "$ref"
+            if git diff --quiet FETCH_HEAD -- scripts/build.ps1; then
+              push_update=false
+            else
+              status=$?
+              if [[ "$status" -ne 1 ]]; then
+                exit "$status"
+              fi
+            fi
+          fi
+
+          if [[ "$push_update" == true ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "$title"
+            git push --force-with-lease="$ref:$remote_sha" origin "HEAD:$ref"
+          fi
+
+          owner="${GITHUB_REPOSITORY%%/*}"
+          pr_number="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f "head=$owner:$branch" \
+            --jq '.[0].number // empty')"
+          if [[ -n "$pr_number" ]]; then
+            gh pr edit "$pr_number" --title "$title" --body "$PR_BODY"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body "$PR_BODY"
+          fi
